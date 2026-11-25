@@ -1,21 +1,10 @@
-Subject: [PATCH] dnsproxy: demote canceled upstream exchanges
-
-Parallel bootstrap resolution returns the first successful result and cancels
-the remaining lookups.  Treating this expected context cancellation as a
-timeout promotes it to ERROR and floods the system log.
-
-Keep cancellations at DEBUG while retaining ERROR logging for deadlines and
-real network timeouts.  Verbose logging can still expose canceled exchanges
-when troubleshooting.
----
- upstream/upstream.go               | 1 -
- upstream/upstream_internal_test.go | 7 +++++++
- 2 files changed, 7 insertions(+), 1 deletion(-)
+Subject: [PATCH] Keep expected canceled exchanges at debug level
 
 diff --git a/upstream/upstream.go b/upstream/upstream.go
+index 93ebb04..31def1a 100644
 --- a/upstream/upstream.go
 +++ b/upstream/upstream.go
-@@ -381,7 +381,6 @@ func isTimeout(err error) (ok bool) {
+@@ -390,7 +390,6 @@ func isTimeout(err error) (ok bool) {
  	var netErr net.Error
  	switch {
  	case
@@ -24,9 +13,10 @@ diff --git a/upstream/upstream.go b/upstream/upstream.go
  		errors.Is(err, os.ErrDeadlineExceeded):
  		return true
 diff --git a/upstream/upstream_internal_test.go b/upstream/upstream_internal_test.go
+index 38d5fb5..98ae263 100644
 --- a/upstream/upstream_internal_test.go
 +++ b/upstream/upstream_internal_test.go
-@@ -35,6 +35,13 @@ import (
+@@ -39,6 +39,13 @@ const testTimeout = 2 * time.Second
  // testLogger is common logger for tests.
  var testLogger = slogutil.NewDiscardLogger()
  
@@ -39,4 +29,4 @@ diff --git a/upstream/upstream_internal_test.go b/upstream/upstream_internal_tes
 +
  // TODO(ameshkov): Make tests here not depend on external servers.
  
- // TODO(d.kolyshev): Remove this after quic-go has migrated to slog.
+ func TestMain(m *testing.M) {

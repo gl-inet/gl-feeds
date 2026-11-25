@@ -5,17 +5,17 @@
 include $(TOPDIR)/rules.mk
 
 PKG_NAME:=dnsproxy
-PKG_VERSION:=0.79.0
+PKG_VERSION:=0.83.2
 PKG_RELEASE:=1
 
 PKG_SOURCE:=$(PKG_NAME)-$(PKG_VERSION).tar.gz
 PKG_SOURCE_URL:=https://codeload.github.com/AdguardTeam/dnsproxy/tar.gz/v$(PKG_VERSION)?
-PKG_HASH:=fd96e9694ab9b93c5f85a551920128f31e63a2deaeab9c8aa0e7579566feef32
+PKG_HASH:=85498aa8214756bdbf3910fdac82fc5dc21b74c7f6dcb5086e6903f81d1d481e
 
-DNSCRYPT_VERSION:=2.4.0
+DNSCRYPT_VERSION:=0.0.2
 DNSCRYPT_SOURCE:=dnscrypt-$(DNSCRYPT_VERSION).tar.gz
-DNSCRYPT_URL:=https://codeload.github.com/ameshkov/dnscrypt/tar.gz/v$(DNSCRYPT_VERSION)?
-DNSCRYPT_HASH:=a3b01bd53a169369a3c96f7aa60516fbb843af0f58cd2b866c38b52a4e4344c1
+DNSCRYPT_URL:=https://codeload.github.com/AdguardTeam/dnscrypt/tar.gz/v$(DNSCRYPT_VERSION)?
+DNSCRYPT_HASH:=9eb3dfc488a2046a7990ae334569be03ec17dcfef5b99d745d0d5a716c68a149
 
 GO_MOD_PROXY?=https://proxy.golang.org,direct
 GO_MOD_SUMDB?=sum.golang.org
@@ -30,7 +30,7 @@ PKG_USE_MIPS16:=0
 PKG_BUILD_FLAGS:=no-mips16
 
 GO_PKG:=github.com/AdguardTeam/dnsproxy
-GO_PKG_LDFLAGS_X:=main.VersionString=$(PKG_VERSION)
+GO_PKG_LDFLAGS_X:=github.com/AdguardTeam/golibs/version.version=$(PKG_VERSION)
 GO_PKG_TAGS+=dnsproxy_trim_downstream
 
 include $(INCLUDE_DIR)/package.mk
@@ -69,13 +69,14 @@ endef
 
 define Build/Prepare
 	$(call Build/Prepare/Default)
-	rm -rf $(PKG_BUILD_DIR)/../dnscrypt
-	mkdir -p $(PKG_BUILD_DIR)/../dnscrypt
-	$(TAR) -xzf $(DL_DIR)/$(DNSCRYPT_SOURCE) -C $(PKG_BUILD_DIR)/../dnscrypt --strip-components=1
-	cd $(PKG_BUILD_DIR)/../dnscrypt && patch -p1 < $(CURDIR)/patches-dnscrypt/0001-support-setting-upstream-query-mark-for-vpn-policy.patch
+	rm -rf $(PKG_BUILD_DIR)/gl-deps/dnscrypt
+	mkdir -p $(PKG_BUILD_DIR)/gl-deps/dnscrypt
+	$(TAR) -xzf $(DL_DIR)/$(DNSCRYPT_SOURCE) -C $(PKG_BUILD_DIR)/gl-deps/dnscrypt --strip-components=1
+	cd $(PKG_BUILD_DIR)/gl-deps/dnscrypt && patch -p1 < $(CURDIR)/patches-dnscrypt/0001-support-setting-upstream-query-mark-for-vpn-policy.patch
 	cd $(PKG_BUILD_DIR) && \
-		go mod edit -replace=github.com/ameshkov/dnscrypt/v2=../dnscrypt && \
-		GOPROXY=$(GO_MOD_PROXY) GOSUMDB=$(GO_MOD_SUMDB) go mod tidy
+		$(GO_PKG_BUILD_VARS) $(STAGING_DIR_HOSTPKG)/bin/go mod edit -replace=github.com/AdguardTeam/dnscrypt=./gl-deps/dnscrypt && \
+		GOPROXY=$(GO_MOD_PROXY) GOSUMDB=$(GO_MOD_SUMDB) $(GO_PKG_BUILD_VARS) $(STAGING_DIR_HOSTPKG)/bin/go get github.com/vishvananda/netlink@v1.3.1 && \
+		GOPROXY=$(GO_MOD_PROXY) GOSUMDB=$(GO_MOD_SUMDB) $(GO_PKG_BUILD_VARS) $(STAGING_DIR_HOSTPKG)/bin/go mod tidy
 endef
 
 define Dnsproxy/UPX
