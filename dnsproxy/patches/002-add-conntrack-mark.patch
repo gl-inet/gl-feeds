@@ -1,41 +1,4 @@
-From f49d0091aba9c454d460a75c6a8d9f11afecfdc2 Mon Sep 17 00:00:00 2001
-From: Dongming Han <handongming@gl-inet.com>
-Date: Mon, 6 Jul 2026 12:23:31 +0800
-Subject: [PATCH] dnsproxy: propagate conntrack mark to upstream queries
-
-Read the conntrack mark from downstream DNS requests and carry it through the
-request context so upstream sockets can be opened with the matching SO_MARK.
-
-Cover the supported upstream paths, including UDP/TCP, DoT, DoH, DoQ, HTTP/3,
-DNSCrypt certificate fetch and exchange paths, and fastest-address selection.
----
- fastip/fastest.go                          |  77 ++--
- go.mod                                     |   7 +
- go.sum                                     |  26 +-
- internal/bootstrap/bootstrap.go            |  83 ++++-
- internal/bootstrap/bootstrap_mark_linux.go |  19 +
- internal/bootstrap/bootstrap_mark_stub.go  |  12 +
- internal/cmd/args.go                       |   8 +
- internal/cmd/config.go                     |   4 +
- internal/cmd/proxy.go                      |   1 +
- proxy/config.go                            |   4 +
- proxy/conntrack_linux.go                   | 119 ++++++
- proxy/dns64.go                             |   4 +-
- proxy/dnscontext.go                        |   3 +
- proxy/exchange.go                          |  13 +-
- proxy/proxy.go                             |  60 ++-
- proxy/stats.go                             |  15 +
- upstream/dnscrypt.go                       | 179 ++++++---
- upstream/doh.go                            | 410 ++++++++++++++-------
- upstream/doq.go                            | 256 ++++++++++---
- upstream/dot.go                            |  76 +++-
- upstream/parallel.go                       | 107 ++++++
- upstream/plain.go                          |  58 ++-
- upstream/upstream.go                       |  16 +
- 23 files changed, 1248 insertions(+), 309 deletions(-)
- create mode 100644 internal/bootstrap/bootstrap_mark_linux.go
- create mode 100644 internal/bootstrap/bootstrap_mark_stub.go
- create mode 100644 proxy/conntrack_linux.go
+Subject: [PATCH] Propagate conntrack marks with the verified v0.83.2 implementation
 
 diff --git a/fastip/fastest.go b/fastip/fastest.go
 index bc35d47..7f89d2f 100644
@@ -139,140 +102,8 @@ index bc35d47..7f89d2f 100644
  // prepareReply converts replies into the DNS answer message according to res.
  // The returned upstream is the one which replied with the fastest address.
  func (f *FastestAddr) prepareReply(
-diff --git a/go.mod b/go.mod
-index cfd5874..3f14c02 100644
---- a/go.mod
-+++ b/go.mod
-@@ -21,6 +21,8 @@ require (
- 	gopkg.in/yaml.v3 v3.0.1
- )
- 
-+require github.com/florianl/go-conntrack v0.7.0
-+
- require (
- 	cloud.google.com/go v0.123.0 // indirect
- 	cloud.google.com/go/auth v0.17.0 // indirect
-@@ -43,8 +45,11 @@ require (
- 	github.com/gookit/color v1.6.0 // indirect
- 	github.com/gordonklaus/ineffassign v0.2.0 // indirect
- 	github.com/gorilla/websocket v1.5.3 // indirect
-+	github.com/josharian/native v1.0.0 // indirect
- 	github.com/jstemmer/go-junit-report/v2 v2.1.0 // indirect
- 	github.com/kisielk/errcheck v1.9.0 // indirect
-+	github.com/mdlayher/netlink v1.6.2 // indirect
-+	github.com/mdlayher/socket v0.2.3 // indirect
- 	github.com/pmezard/go-difflib v1.0.0 // indirect
- 	github.com/quic-go/qpack v0.5.1 // indirect
- 	github.com/robfig/cron/v3 v3.0.1 // indirect
-@@ -106,3 +111,5 @@ tool (
- 	mvdan.cc/sh/v3/cmd/shfmt
- 	mvdan.cc/unparam
- )
-+
-+replace github.com/ameshkov/dnscrypt/v2 => ../dnscrypt
-diff --git a/go.sum b/go.sum
-index 4e3319f..b6f21b7 100644
---- a/go.sum
-+++ b/go.sum
-@@ -10,8 +10,6 @@ github.com/BurntSushi/toml v1.5.0 h1:W5quZX/G/csjUnuI8SUYlsHs9M38FC7znL0lIO+DvMg
- github.com/BurntSushi/toml v1.5.0/go.mod h1:ukJfTF/6rtPPRCnwkur4qwRxa8vTRFBF0uk2lLoLwho=
- github.com/Masterminds/semver/v3 v3.4.0 h1:Zog+i5UMtVoCU8oKka5P7i9q9HgrJeGzI9SA1Xbatp0=
- github.com/Masterminds/semver/v3 v3.4.0/go.mod h1:4V+yj/TJE1HU9XfppCwVMZq3I84lprf4nC11bSS5beM=
--github.com/ameshkov/dnscrypt/v2 v2.4.0 h1:if6ZG2cuQmcP2TwSY+D0+8+xbPfoatufGlOQTMNkI9o=
--github.com/ameshkov/dnscrypt/v2 v2.4.0/go.mod h1:WpEFV2uhebXb8Jhes/5/fSdpmhGV8TL22RDaeWwV6hI=
- github.com/ameshkov/dnsstamps v1.0.3 h1:Srzik+J9mivH1alRACTbys2xOxs0lRH9qnTA7Y1OYVo=
- github.com/ameshkov/dnsstamps v1.0.3/go.mod h1:Ii3eUu73dx4Vw5O4wjzmT5+lkCwovjzaEZZ4gKyIH5A=
- github.com/anthropics/anthropic-sdk-go v1.19.0 h1:mO6E+ffSzLRvR/YUH9KJC0uGw0uV8GjISIuzem//3KE=
-@@ -26,6 +24,8 @@ github.com/davecgh/go-spew v1.1.1 h1:vj9j/u1bqnvCEfJOwUhtlOARqs3+rkHYY13jYWTU97c
- github.com/davecgh/go-spew v1.1.1/go.mod h1:J7Y8YcW2NihsgmVo/mv3lAwl/skON4iLHjSsI+c5H38=
- github.com/felixge/httpsnoop v1.0.4 h1:NFTV2Zj1bL4mc9sqWACXbQFVBBg2W3GPvqp8/ESS2Wg=
- github.com/felixge/httpsnoop v1.0.4/go.mod h1:m8KPJKqk1gH5J9DgRY2ASl2lWCfGKXixSwevea8zH2U=
-+github.com/florianl/go-conntrack v0.7.0 h1:kWbRhLRUqBlmi2ncASmygN5yI281wlpnTUJs69tcs7g=
-+github.com/florianl/go-conntrack v0.7.0/go.mod h1:7kzfTjtQCRsAVkuornpI8KiwFfa79QmcZXZQex1IXhU=
- github.com/fzipp/gocyclo v0.6.0 h1:lsblElZG7d3ALtGMx9fmxeTKZaLLpU8mET09yN4BBLo=
- github.com/fzipp/gocyclo v0.6.0/go.mod h1:rXPyn8fnlpa0R2csP/31uerbiVBugk5whMdlyaLkLoA=
- github.com/go-logr/logr v1.2.2/go.mod h1:jdQByPbusPIv2/zmleS9BjJVeZ6kBagPoEUsqbVz/1A=
-@@ -43,7 +43,9 @@ github.com/golangci/misspell v0.7.0 h1:4GOHr/T1lTW0hhR4tgaaV1WS/lJ+ncvYCoFKmqJsj
- github.com/golangci/misspell v0.7.0/go.mod h1:WZyyI2P3hxPY2UVHs3cS8YcllAeyfquQcKfdeE9AFVg=
- github.com/google/go-cmdtest v0.4.1-0.20220921163831-55ab3332a786 h1:rcv+Ippz6RAtvaGgKxc+8FQIpxHgsF+HBzPyYL2cyVU=
- github.com/google/go-cmdtest v0.4.1-0.20220921163831-55ab3332a786/go.mod h1:apVn/GCasLZUVpAJ6oWAuyP7Ne7CEsQbTnc0plM3m+o=
-+github.com/google/go-cmp v0.5.7/go.mod h1:n+brtR0CgQNWTVd5ZUFpTBC8YFBDLK/h/bpaJ8/DtOE=
- github.com/google/go-cmp v0.5.8/go.mod h1:17dUlkBOakJ0+DkrSSNjCkIjxS6bF9zb3elmeNGIjoY=
-+github.com/google/go-cmp v0.5.9/go.mod h1:17dUlkBOakJ0+DkrSSNjCkIjxS6bF9zb3elmeNGIjoY=
- github.com/google/go-cmp v0.7.0 h1:wk8382ETsv4JYUZwIsn6YpYiWiBsYLSJiTsyBybVuN8=
- github.com/google/go-cmp v0.7.0/go.mod h1:pXiqmnSA92OHEEa9HXL2W4E7lf9JzCmGVUdgjX3N/iU=
- github.com/google/pprof v0.0.0-20250820193118-f64d9cf942d6 h1:EEHtgt9IwisQ2AZ4pIsMjahcegHh6rmhqxzIRQIyepY=
-@@ -68,6 +70,8 @@ github.com/gordonklaus/ineffassign v0.2.0 h1:Uths4KnmwxNJNzq87fwQQDDnbNb7De00VOk
- github.com/gordonklaus/ineffassign v0.2.0/go.mod h1:TIpymnagPSexySzs7F9FnO1XFTy8IT3a59vmZp5Y9Lw=
- github.com/gorilla/websocket v1.5.3 h1:saDtZ6Pbx/0u+bgYQ3q96pZgCzfhKXGPqt7kZ72aNNg=
- github.com/gorilla/websocket v1.5.3/go.mod h1:YR8l580nyteQvAITg2hZ9XVh4b55+EU/adAjf1fMHhE=
-+github.com/josharian/native v1.0.0 h1:Ts/E8zCSEsG17dUqv7joXJFybuMLjQfWE04tsBODTxk=
-+github.com/josharian/native v1.0.0/go.mod h1:7X/raswPFr05uY3HiLlYeyQntB6OO7E/d2Cu7qoaN2w=
- github.com/jstemmer/go-junit-report/v2 v2.1.0 h1:X3+hPYlSczH9IMIpSC9CQSZA0L+BipYafciZUWHEmsc=
- github.com/jstemmer/go-junit-report/v2 v2.1.0/go.mod h1:mgHVr7VUo5Tn8OLVr1cKnLuEy0M92wdRntM99h7RkgQ=
- github.com/kisielk/errcheck v1.9.0 h1:9xt1zI9EBfcYBvdU1nVrzMzzUPUtPKs9bVSIM3TAb3M=
-@@ -76,6 +80,10 @@ github.com/kr/pretty v0.3.1 h1:flRD4NNwYAUpkphVc1HcthR4KEIFJ65n8Mw5qdRn3LE=
- github.com/kr/pretty v0.3.1/go.mod h1:hoEshYVHaxMs3cyo3Yncou5ZscifuDolrwPKZanG3xk=
- github.com/kr/text v0.2.0 h1:5Nx0Ya0ZqY2ygV366QzturHI13Jq95ApcVaJBhpS+AY=
- github.com/kr/text v0.2.0/go.mod h1:eLer722TekiGuMkidMxC/pM04lWEeraHUUmBw8l2grE=
-+github.com/mdlayher/netlink v1.6.2 h1:D2zGSkvYsJ6NreeED3JiVTu1lj2sIYATqSaZlhPzUgQ=
-+github.com/mdlayher/netlink v1.6.2/go.mod h1:O1HXX2sIWSMJ3Qn1BYZk1yZM+7iMki/uYGGiwGyq/iU=
-+github.com/mdlayher/socket v0.2.3 h1:XZA2X2TjdOwNoNPVPclRCURoX/hokBY8nkTmRZFEheM=
-+github.com/mdlayher/socket v0.2.3/go.mod h1:bz12/FozYNH/VbvC3q7TRIK/Y6dH1kCKsXaUeXi/FmY=
- github.com/miekg/dns v1.1.68 h1:jsSRkNozw7G/mnmXULynzMNIsgY2dHC8LO6U6Ij2JEA=
- github.com/miekg/dns v1.1.68/go.mod h1:fujopn7TB3Pu3JM69XaawiU0wqjpL9/8xGop5UrTPps=
- github.com/onsi/ginkgo/v2 v2.26.0 h1:1J4Wut1IlYZNEAWIV3ALrT9NfiaGW2cDCJQSFQMs/gE=
-@@ -135,6 +143,7 @@ go.uber.org/mock v0.6.0 h1:hyF9dfmbgIX5EfOdasqLsWD6xqpNZlXblLB/Dbnwv3Y=
- go.uber.org/mock v0.6.0/go.mod h1:KiVJ4BqZJaMj4svdfmHM0AUx4NJYO8ZNpPnZn1Z+BBU=
- go.yaml.in/yaml/v3 v3.0.4 h1:tfq32ie2Jv2UxXFdLJdh3jXuOzWiL1fo0bu/FbuKpbc=
- go.yaml.in/yaml/v3 v3.0.4/go.mod h1:DhzuOOF2ATzADvBadXxruRBLzYTpT36CKvDb3+aBEFg=
-+golang.org/x/crypto v0.0.0-20190308221718-c2843e01d9a2/go.mod h1:djNgcEr1/C05ACkg1iLfiJU5Ep61QUkGW8qpdssI0+w=
- golang.org/x/crypto v0.45.0 h1:jMBrvKuj23MTlT0bQEOBcAE0mjg8mK9RXFhRH6nyF3Q=
- golang.org/x/crypto v0.45.0/go.mod h1:XTGrrkGJve7CYK7J8PEww4aY7gM3qMCElcJQ8n8JdX4=
- golang.org/x/exp v0.0.0-20251113190631-e25ba8c21ef6 h1:zfMcR1Cs4KNuomFFgGefv5N0czO2XZpUbxGUy8i8ug0=
-@@ -143,20 +152,32 @@ golang.org/x/exp/typeparams v0.0.0-20251125195548-87e1e737ad39 h1:yzGKB4T4r1nFi6
- golang.org/x/exp/typeparams v0.0.0-20251125195548-87e1e737ad39/go.mod h1:4Mzdyp/6jzw9auFDJ3OMF5qksa7UvPnzKqTVGcb04ms=
- golang.org/x/mod v0.30.0 h1:fDEXFVZ/fmCKProc/yAXXUijritrDzahmwwefnjoPFk=
- golang.org/x/mod v0.30.0/go.mod h1:lAsf5O2EvJeSFMiBxXDki7sCgAxEUcZHXoXMKT4GJKc=
-+golang.org/x/net v0.0.0-20190503192946-f4e77d36d62c/go.mod h1:t9HGtf8HONx5eT2rtn7q6eTqICYqUVnKs3thJo3Qplg=
-+golang.org/x/net v0.0.0-20220923203811-8be639271d50/go.mod h1:YDH+HFinaLZZlnHAfSS6ZXJJ9M9t4Dl22yv3iI2vPwk=
- golang.org/x/net v0.47.0 h1:Mx+4dIFzqraBXUugkia1OOvlD6LemFo1ALMHjrXDOhY=
- golang.org/x/net v0.47.0/go.mod h1:/jNxtkgq5yWUGYkaZGqo27cfGZ1c5Nen03aYrrKpVRU=
-+golang.org/x/sync v0.0.0-20210220032951-036812b2e83c/go.mod h1:RxMgew5VJxzue5/jJTE5uejpjVlOe/izrB70Jof72aM=
-+golang.org/x/sync v0.0.0-20220923202941-7f9b1623fab7/go.mod h1:RxMgew5VJxzue5/jJTE5uejpjVlOe/izrB70Jof72aM=
- golang.org/x/sync v0.18.0 h1:kr88TuHDroi+UVf+0hZnirlk8o8T+4MrK6mr60WkH/I=
- golang.org/x/sync v0.18.0/go.mod h1:9KTHXmSnoGruLpwFjVSX0lNNA75CykiMECbovNTZqGI=
-+golang.org/x/sys v0.0.0-20190215142949-d0b11bdaac8a/go.mod h1:STP8DvDyc/dI5b8T5hshtkjS+E42TnysNCUPdjciGhY=
-+golang.org/x/sys v0.0.0-20210615035016-665e8c7367d1/go.mod h1:oPkhp1MJrh7nUepCBck5+mAzfO9JrbApNNgaTdGDITg=
-+golang.org/x/sys v0.0.0-20220319134239-a9b59b0215f8/go.mod h1:oPkhp1MJrh7nUepCBck5+mAzfO9JrbApNNgaTdGDITg=
-+golang.org/x/sys v0.0.0-20220728004956-3c1f35247d10/go.mod h1:oPkhp1MJrh7nUepCBck5+mAzfO9JrbApNNgaTdGDITg=
- golang.org/x/sys v0.38.0 h1:3yZWxaJjBmCWXqhN1qh02AkOnCQ1poK6oF+a7xWL6Gc=
- golang.org/x/sys v0.38.0/go.mod h1:OgkHotnGiDImocRcuBABYBEXf8A9a87e/uXjp9XT3ks=
- golang.org/x/telemetry v0.0.0-20251203150158-8fff8a5912fc h1:bH6xUXay0AIFMElXG2rQ4uiE+7ncwtiOdPfYK1NK2XA=
- golang.org/x/telemetry v0.0.0-20251203150158-8fff8a5912fc/go.mod h1:hKdjCMrbv9skySur+Nek8Hd0uJ0GuxJIoIX2payrIdQ=
-+golang.org/x/term v0.0.0-20210927222741-03fcf44c2211/go.mod h1:jbD1KX2456YbFQfuXm/mYQcufACuNUgVhRMnK/tPxf8=
- golang.org/x/term v0.37.0 h1:8EGAD0qCmHYZg6J17DvsMy9/wJ7/D/4pV/wfnld5lTU=
- golang.org/x/term v0.37.0/go.mod h1:5pB4lxRNYYVZuTLmy8oR2BH8dflOR+IbTYFD8fi3254=
-+golang.org/x/text v0.3.0/go.mod h1:NqM8EUOU14njkJ3fqMW+pc6Ldnwhi/IjpwHt7yyuwOQ=
-+golang.org/x/text v0.3.7/go.mod h1:u+2+/6zg+i71rQMx5EYifcz6MCKuco9NR6JIITiCfzQ=
- golang.org/x/text v0.31.0 h1:aC8ghyu4JhP8VojJ2lEHBnochRno1sgL6nEi9WGFGMM=
- golang.org/x/text v0.31.0/go.mod h1:tKRAlv61yKIjGGHX/4tP1LTbc13YSec1pxVEWXzfoeM=
- golang.org/x/time v0.12.0 h1:ScB/8o8olJvc+CQPWrK3fPZNfh7qgwCrY0zJmoEQLSE=
- golang.org/x/time v0.12.0/go.mod h1:CDIdPxbZBQxdj6cxyCIdrNogrJKMJ7pr37NYpMcMDSg=
-+golang.org/x/tools v0.0.0-20180917221912-90fa682c2a6e/go.mod h1:n7NCudcB/nEzxVGmLbDWY5pfWTLqBcC2KZ6jyYvM4mQ=
- golang.org/x/tools v0.39.0 h1:ik4ho21kwuQln40uelmciQPp9SipgNDdrafrYA4TmQQ=
- golang.org/x/tools v0.39.0/go.mod h1:JnefbkDPyD8UU2kI5fuf8ZX4/yUeh9W877ZeBONxUqQ=
- golang.org/x/tools/go/expect v0.1.1-deprecated h1:jpBZDwmgPhXsKZC6WhL20P4b/wmnpsEAGHaNy0n/rJM=
-@@ -165,6 +186,7 @@ golang.org/x/tools/go/packages/packagestest v0.1.1-deprecated h1:1h2MnaIAIXISqTF
- golang.org/x/tools/go/packages/packagestest v0.1.1-deprecated/go.mod h1:RVAQXBGNv1ib0J382/DPCRS/BPnsGebyM1Gj5VSDpG8=
- golang.org/x/vuln v1.1.4 h1:Ju8QsuyhX3Hk8ma3CesTbO8vfJD9EvUBgHvkxHBzj0I=
- golang.org/x/vuln v1.1.4/go.mod h1:F+45wmU18ym/ca5PLTPLsSzr2KppzswxPP603ldA67s=
-+golang.org/x/xerrors v0.0.0-20191204190536-9bdfabe68543/go.mod h1:I/5z698sn9Ka8TeJc9MKroUUfqBBauWjQqLJ2OPfmY0=
- gonum.org/v1/gonum v0.16.0 h1:5+ul4Swaf3ESvrOnidPp4GZbzf0mxVQpDCYUQE7OJfk=
- gonum.org/v1/gonum v0.16.0/go.mod h1:fef3am4MQ93R2HHpKnLk4/Tbh/s0+wqD5nfa6Pnwy4E=
- google.golang.org/genai v1.37.0 h1:dgp71k1wQ+/+APdZrN3LFgAGnVnr5IdTF1Oj0Dg+BQc=
 diff --git a/internal/bootstrap/bootstrap.go b/internal/bootstrap/bootstrap.go
-index c9fb04f..4bf8737 100644
+index c9fb04f..945a827 100644
 --- a/internal/bootstrap/bootstrap.go
 +++ b/internal/bootstrap/bootstrap.go
 @@ -10,6 +10,7 @@ import (
@@ -283,7 +114,7 @@ index c9fb04f..4bf8737 100644
  	"time"
  
  	"github.com/AdguardTeam/golibs/errors"
-@@ -17,6 +18,62 @@ import (
+@@ -17,6 +18,71 @@ import (
  	"github.com/AdguardTeam/golibs/netutil"
  )
  
@@ -306,6 +137,15 @@ index c9fb04f..4bf8737 100644
 +	}
 +	m, ok := v.(uint32)
 +	return m, ok
++}
++
++// ControlWithMark applies the per-query routing mark before connect.
++func ControlWithMark(ctx context.Context, _, _ string, c syscall.RawConn) error {
++	mark, ok := MarkFromContext(ctx)
++	if !ok {
++		return nil
++	}
++	return setConnMarkRaw(c, mark)
 +}
 +
 +// sysCaller is implemented by net.Conn/net.PacketConn types that expose
@@ -346,7 +186,7 @@ index c9fb04f..4bf8737 100644
  // Network is a network type for use in [Resolver]'s methods.
  type Network = string
  
-@@ -105,11 +162,9 @@ func NewDialContext(timeout time.Duration, l *slog.Logger, addrs ...string) (h D
+@@ -105,11 +171,9 @@ func NewDialContext(timeout time.Duration, l *slog.Logger, addrs ...string) (h D
  		}
  	}
  
@@ -360,7 +200,7 @@ index c9fb04f..4bf8737 100644
  		var errs []error
  
  		// Return first succeeded connection.  Note that we're using addrs
-@@ -119,7 +174,19 @@ func NewDialContext(timeout time.Duration, l *slog.Logger, addrs ...string) (h D
+@@ -119,7 +183,19 @@ func NewDialContext(timeout time.Duration, l *slog.Logger, addrs ...string) (h D
  			a.DebugContext(ctx, "dialing", "idx", i+1, "total", addrLen)
  
  			start := time.Now()
@@ -381,7 +221,7 @@ index c9fb04f..4bf8737 100644
  			elapsed := time.Since(start)
  			if err != nil {
  				a.DebugContext(ctx, "connection failed", "elapsed", elapsed, slogutil.KeyError, err)
-@@ -128,7 +195,11 @@ func NewDialContext(timeout time.Duration, l *slog.Logger, addrs ...string) (h D
+@@ -128,7 +204,11 @@ func NewDialContext(timeout time.Duration, l *slog.Logger, addrs ...string) (h D
  				continue
  			}
  
@@ -438,7 +278,7 @@ index 0000000..a58b705
 +	return nil
 +}
 diff --git a/internal/cmd/args.go b/internal/cmd/args.go
-index c498450..0024a3d 100644
+index 2ba0a14..c044b6d 100644
 --- a/internal/cmd/args.go
 +++ b/internal/cmd/args.go
 @@ -67,6 +67,7 @@ const (
@@ -446,12 +286,12 @@ index c498450..0024a3d 100644
  	dns64Idx
  	usePrivateRDNSIdx
 +	enableConntrackIdx
- )
- 
- // commandLineOption contains information about a command-line option: its long
-@@ -405,6 +406,12 @@ var commandLineOptions = []*commandLineOption{
- 		short:     "",
- 		valueType: "",
+ 	dohRoutesIdx
+ 	dohInsecureEnabledIdx
+ 	dnssecEnabledIdx
+@@ -426,6 +427,12 @@ var commandLineOptions = []*commandLineOption{
+ 		short:       "",
+ 		valueType:   "",
  	},
 +	enableConntrackIdx: {
 +		description: "If specified, synchronize downstream conntrack marks to upstream sockets.",
@@ -462,19 +302,19 @@ index c498450..0024a3d 100644
  }
  
  // parseCmdLineOptions parses the command-line options.  conf must not be nil.
-@@ -464,6 +471,7 @@ func parseCmdLineOptions(conf *configuration) (err error) {
+@@ -485,6 +492,7 @@ func parseCmdLineOptions(conf *configuration) (err error) {
  		pendingRequestsEnabledIdx:   &conf.PendingRequestsEnabled,
  		dns64Idx:                    &conf.DNS64,
  		usePrivateRDNSIdx:           &conf.UsePrivateRDNS,
 +		enableConntrackIdx:          &conf.EnableConntrack,
- 	} {
- 		addOption(flags, fieldPtr, commandLineOptions[i])
- 	}
+ 		dohRoutesIdx:                &conf.DoHRoutes,
+ 		dohInsecureEnabledIdx:       &conf.DoHInsecureEnabled,
+ 		dnssecEnabledIdx:            &conf.DNSSECEnabled,
 diff --git a/internal/cmd/config.go b/internal/cmd/config.go
-index 376930c..7a7b21f 100644
+index 3d9a032..d33a455 100644
 --- a/internal/cmd/config.go
 +++ b/internal/cmd/config.go
-@@ -200,6 +200,10 @@ type configuration struct {
+@@ -213,6 +213,10 @@ type configuration struct {
  	// lookups of private addresses, including the requests for authority
  	// records, such as SOA and NS.
  	UsePrivateRDNS bool `yaml:"use-private-rdns"`
@@ -486,11 +326,11 @@ index 376930c..7a7b21f 100644
  
  // parseConfig returns options parsed from the command args or config file.  If
 diff --git a/internal/cmd/proxy.go b/internal/cmd/proxy.go
-index 93a7471..d360e0b 100644
+index ce57244..e2817cf 100644
 --- a/internal/cmd/proxy.go
 +++ b/internal/cmd/proxy.go
-@@ -81,6 +81,7 @@ func createProxyConfig(
- 		HTTPSServerName:        conf.HTTPSServerName,
+@@ -103,6 +103,7 @@ func createProxyConfig(
+ 		UDPBufferSize:          conf.UDPBufferSize,
  		MaxGoroutines:          conf.MaxGoRoutines,
  		UsePrivateRDNS:         conf.UsePrivateRDNS,
 +		EnableConntrack:        conf.EnableConntrack,
@@ -498,10 +338,10 @@ index 93a7471..d360e0b 100644
  		RequestHandler:         ratelimitMw.Wrap(preMw.Wrap(proxy.DefaultHandler{})),
  		PendingRequests: &proxy.PendingRequestsConfig{
 diff --git a/proxy/config.go b/proxy/config.go
-index 4a56005..c0152c9 100644
+index a56a504..5a27357 100644
 --- a/proxy/config.go
 +++ b/proxy/config.go
-@@ -234,6 +234,10 @@ type Config struct {
+@@ -226,6 +226,10 @@ type Config struct {
  	// PreferIPv6 tells the proxy to prefer IPv6 addresses when bootstrapping
  	// upstreams that use hostnames.
  	PreferIPv6 bool
@@ -514,109 +354,67 @@ index 4a56005..c0152c9 100644
  // PendingRequestsConfig is the configuration for tracking identical requests.
 diff --git a/proxy/conntrack_linux.go b/proxy/conntrack_linux.go
 new file mode 100644
-index 0000000..0f803ca
+index 0000000..53d930f
 --- /dev/null
 +++ b/proxy/conntrack_linux.go
-@@ -0,0 +1,119 @@
+@@ -0,0 +1,68 @@
 +//go:build linux
 +
 +package proxy
 +
 +import (
++	"encoding/binary"
 +	"fmt"
-+	"log"
 +	"net"
-+	"sync"
 +	"syscall"
 +
-+	ct "github.com/florianl/go-conntrack"
++	"github.com/vishvananda/netlink/nl"
++	"golang.org/x/sys/unix"
 +)
 +
-+var (
-+	nfct       *ct.Nfct
-+	nfctOnce   sync.Once
-+	nfctError  error
-+	nfctMutex  sync.Mutex // protects access to nfct
-+)
-+
-+// initConntrack initializes the conntrack connection
-+func initConntrack() error {
-+	nfctOnce.Do(func() {
-+		var err error
-+		nfct, err = ct.Open(&ct.Config{})
-+		if err != nil {
-+			nfctError = fmt.Errorf("failed to open conntrack: %v", err)
-+		}
-+	})
-+	return nfctError
-+}
-+
-+// getIPv4 returns the IPv4 address if the IP is IPv4 or IPv4-mapped IPv6
-+func getIPv4(ip net.IP) net.IP {
-+	if v4 := ip.To4(); v4 != nil {
-+		return v4
-+	}
-+	return nil
-+}
-+
-+// getConnMark is a helper function that returns the mark of a connection.
-+// When EnableConntrack is true, it returns an error if mark retrieval fails.
-+func (p *Proxy) getConnMark(src, dst net.IP, srcPort, dstPort uint16, proto uint8) (uint32, error) {
++// getConnMark performs one CT_GET lookup for the inbound DNS flow. The
++// kernel can send a multipart-flagged flow followed by an ACK without DONE.
++func (p *Proxy) getConnMark(local, remote net.IP, localPort, remotePort uint16, proto uint8) (uint32, error) {
 +	if !p.EnableConntrack {
 +		return 0, nil
 +	}
-+
-+	if err := initConntrack(); err != nil {
-+		log.Printf("Failed to init conntrack: %v", err)
-+		return 0, fmt.Errorf("conntrack initialization failed: %w", err)
++	family, srcType, dstType := unix.AF_INET6, nl.CTA_IP_V6_SRC, nl.CTA_IP_V6_DST
++	if remote.To4() != nil {
++		family, srcType, dstType = unix.AF_INET, nl.CTA_IP_V4_SRC, nl.CTA_IP_V4_DST
++		local, remote = local.To4(), remote.To4()
 +	}
-+
-+	nfctMutex.Lock()
-+	defer nfctMutex.Unlock()
-+
-+	// if it's an IPv6 any address (::), try to use the peer's address family
-+	if src.Equal(net.IPv6unspecified) && getIPv4(dst) != nil {
-+		src = net.IPv4zero // use 0.0.0.0
-+	}
-+
-+	// determine address family
-+	family := ct.IPv6
-+	if getIPv4(dst) != nil {
-+		family = ct.IPv4
-+	}
-+
-+	// create query conditions
-+	match := ct.Con{
-+		Origin: &ct.IPTuple{
-+			Src: &src,
-+			Dst: &dst,
-+			Proto: &ct.ProtoTuple{
-+				Number:  uint8ptr(proto),
-+				SrcPort: uint16ptr(srcPort),
-+				DstPort: uint16ptr(dstPort),
-+			},
-+		},
-+	}
-+
-+	// query connection
-+	conns, err := nfct.Get(ct.Conntrack, family, match)
++	req := nl.NewNetlinkRequest(unix.NFNL_SUBSYS_CTNETLINK<<8|nl.IPCTNL_MSG_CT_GET, unix.NLM_F_ACK)
++	req.AddData(&nl.Nfgenmsg{NfgenFamily: uint8(family)})
++	tuple := nl.NewRtAttr(unix.NLA_F_NESTED|nl.CTA_TUPLE_ORIG, nil)
++	ip := tuple.AddRtAttr(unix.NLA_F_NESTED|nl.CTA_TUPLE_IP, nil)
++	ip.AddRtAttr(srcType, remote)
++	ip.AddRtAttr(dstType, local)
++	transport := tuple.AddRtAttr(unix.NLA_F_NESTED|nl.CTA_TUPLE_PROTO, nil)
++	transport.AddRtAttr(nl.CTA_PROTO_NUM, []byte{proto})
++	transport.AddRtAttr(nl.CTA_PROTO_SRC_PORT, nl.BEUint16Attr(remotePort))
++	transport.AddRtAttr(nl.CTA_PROTO_DST_PORT, nl.BEUint16Attr(localPort))
++	req.AddData(tuple)
++	msgs, err := req.Execute(unix.NETLINK_NETFILTER, 0)
 +	if err != nil {
-+		log.Printf("Failed to get connection: %v", err)
-+		return 0, fmt.Errorf("conntrack query failed: %w", err)
++		return 0, fmt.Errorf("conntrack lookup: %w", err)
 +	}
-+
-+	// if connection is found, return its mark
-+	if len(conns) > 0 && conns[0].Mark != nil {
-+		return *conns[0].Mark, nil
++	if len(msgs) != 1 || len(msgs[0]) < 4 {
++		return 0, fmt.Errorf("invalid conntrack response")
 +	}
-+
-+	// Connection not found in conntrack, this could indicate:
-+	// 1. Connection has already been closed
-+	// 2. Connection tracking is not working properly
-+	// 3. Connection was not tracked for some reason
-+	// In strict mode, we must fail to prevent policy bypass
-+	log.Printf("Connection not found in conntrack: %s:%d -> %s:%d proto=%d", src, srcPort, dst, dstPort, proto)
-+	return 0, fmt.Errorf("connection not found in conntrack table")
++	attrs, err := nl.ParseRouteAttr(msgs[0][4:])
++	if err != nil {
++		return 0, err
++	}
++	for _, attr := range attrs {
++		if attr.Attr.Type == nl.CTA_MARK {
++			if len(attr.Value) != 4 {
++				return 0, fmt.Errorf("invalid conntrack mark length %d", len(attr.Value))
++			}
++			return binary.BigEndian.Uint32(attr.Value), nil
++		}
++	}
++	// Linux may omit CTA_MARK for an existing unmarked flow.
++	return 0, nil
 +}
 +
 +// GetConnectionMark returns the mark of a TCP connection.
@@ -628,17 +426,31 @@ index 0000000..0f803ca
 +func (p *Proxy) GetUDPConnectionMark(localAddr, remoteAddr *net.UDPAddr) (uint32, error) {
 +	return p.getConnMark(localAddr.IP, remoteAddr.IP, uint16(localAddr.Port), uint16(remoteAddr.Port), syscall.IPPROTO_UDP)
 +}
+diff --git a/proxy/conntrack_stub.go b/proxy/conntrack_stub.go
+new file mode 100644
+index 0000000..459039c
+--- /dev/null
++++ b/proxy/conntrack_stub.go
+@@ -0,0 +1,17 @@
++//go:build !linux
 +
-+// Helper functions to create pointers to primitive types
-+func uint8ptr(v uint8) *uint8 {
-+	return &v
++package proxy
++
++import "net"
++
++func (p *Proxy) getConnMark(_, _ net.IP, _, _ uint16, _ uint8) (uint32, error) {
++	return 0, nil
 +}
 +
-+func uint16ptr(v uint16) *uint16 {
-+	return &v
++func (p *Proxy) GetConnectionMark(_, _ *net.TCPAddr) (uint32, error) {
++	return 0, nil
++}
++
++func (p *Proxy) GetUDPConnectionMark(_, _ *net.UDPAddr) (uint32, error) {
++	return 0, nil
 +}
 diff --git a/proxy/dns64.go b/proxy/dns64.go
-index 2779ee1..f0c9a0a 100644
+index 8b30291..7c4440b 100644
 --- a/proxy/dns64.go
 +++ b/proxy/dns64.go
 @@ -1,6 +1,7 @@
@@ -649,7 +461,7 @@ index 2779ee1..f0c9a0a 100644
  	"fmt"
  	"net"
  	"net/netip"
-@@ -283,6 +284,7 @@ func (p *Proxy) synthRR(rr dns.RR, soaTTL uint32) (result dns.RR) {
+@@ -277,6 +278,7 @@ func (p *Proxy) synthRR(rr dns.RR, soaTTL uint32) (result dns.RR) {
  // performDNS64 returns the upstream that was used to perform DNS64 request, or
  // nil, if the request was not performed.
  func (p *Proxy) performDNS64(
@@ -657,7 +469,7 @@ index 2779ee1..f0c9a0a 100644
  	origReq *dns.Msg,
  	origResp *dns.Msg,
  	upstreams []upstream.Upstream,
-@@ -299,7 +301,7 @@ func (p *Proxy) performDNS64(
+@@ -293,7 +295,7 @@ func (p *Proxy) performDNS64(
  	host := origReq.Question[0].Name
  	p.logger.Debug("received an empty aaaa response, checking dns64", "host", host)
  
@@ -667,7 +479,7 @@ index 2779ee1..f0c9a0a 100644
  		p.logger.Error("dns64 request failed", slogutil.KeyError, err)
  
 diff --git a/proxy/dnscontext.go b/proxy/dnscontext.go
-index bd3acba..9c071bf 100644
+index 4bb3be1..35cc27f 100644
 --- a/proxy/dnscontext.go
 +++ b/proxy/dnscontext.go
 @@ -96,6 +96,9 @@ type DNSContext struct {
@@ -745,18 +557,18 @@ index a34eaf6..0b86a48 100644
  	// Don't use [time.Since] because it uses [time.Now].
  	dur = p.time.Now().Sub(startTime)
 diff --git a/proxy/proxy.go b/proxy/proxy.go
-index 54e1f7f..2a4f2ee 100644
+index 67b5352..47c3a1d 100644
 --- a/proxy/proxy.go
 +++ b/proxy/proxy.go
-@@ -17,6 +17,7 @@ import (
- 	"time"
+@@ -18,6 +18,7 @@ import (
  
+ 	"github.com/AdguardTeam/dnscrypt"
  	"github.com/AdguardTeam/dnsproxy/fastip"
 +	"github.com/AdguardTeam/dnsproxy/internal/bootstrap"
  	"github.com/AdguardTeam/dnsproxy/internal/dnsmsg"
  	proxynetutil "github.com/AdguardTeam/dnsproxy/internal/netutil"
  	"github.com/AdguardTeam/dnsproxy/upstream"
-@@ -596,9 +597,58 @@ func (p *Proxy) replyFromUpstream(d *DNSContext) (ok bool, err error) {
+@@ -600,9 +601,62 @@ func (p *Proxy) replyFromUpstream(d *DNSContext) (ok bool, err error) {
  	src := "upstream"
  	wrapped := upstreamsWithStats(upstreams)
  
@@ -768,6 +580,8 @@ index 54e1f7f..2a4f2ee 100644
 +			remoteAddr, _ := tcpConn.RemoteAddr().(*net.TCPAddr)
 +			mark, markErr := p.GetConnectionMark(localAddr, remoteAddr)
 +			if markErr != nil {
++				d.Res = p.messages.NewMsgSERVFAIL(req)
++				p.logger.Warn("strict conntrack: blocking upstream query", "err", markErr)
 +				return false, fmt.Errorf(
 +					"strict conntrack mode: failed to get connection mark, blocking upstream query: %w",
 +					markErr,
@@ -793,6 +607,8 @@ index 54e1f7f..2a4f2ee 100644
 +			}
 +			mark, markErr := p.GetUDPConnectionMark(localUDPAddr, remoteUDPAddr)
 +			if markErr != nil {
++				d.Res = p.messages.NewMsgSERVFAIL(req)
++				p.logger.Warn("strict conntrack: blocking upstream query", "err", markErr)
 +				return false, fmt.Errorf(
 +					"strict conntrack mode: failed to get UDP connection mark, blocking upstream query: %w",
 +					markErr,
@@ -817,7 +633,7 @@ index 54e1f7f..2a4f2ee 100644
  		u = dns64Ups
  	} else if p.isBogusNXDomain(resp) {
  		p.logger.Debug("response contains bogus-nxdomain ip")
-@@ -616,7 +666,7 @@ func (p *Proxy) replyFromUpstream(d *DNSContext) (ok bool, err error) {
+@@ -620,7 +674,7 @@ func (p *Proxy) replyFromUpstream(d *DNSContext) (ok bool, err error) {
  		upstreams = p.Fallbacks.getUpstreamsForDomain(req.Question[0].Name)
  
  		wrappedFallbacks = upstreamsWithStats(upstreams)
@@ -826,7 +642,7 @@ index 54e1f7f..2a4f2ee 100644
  	}
  
  	if err != nil {
-@@ -630,8 +680,8 @@ func (p *Proxy) replyFromUpstream(d *DNSContext) (ok bool, err error) {
+@@ -634,8 +688,8 @@ func (p *Proxy) replyFromUpstream(d *DNSContext) (ok bool, err error) {
  	unwrapped, stats := collectQueryStats(p.UpstreamMode, u, wrapped, wrappedFallbacks)
  	d.queryStatistics = stats
  
@@ -878,287 +694,52 @@ index 1b406ee..9962593 100644
  func (u *upstreamWithStats) Address() (addr string) {
  	return u.upstream.Address()
 diff --git a/upstream/dnscrypt.go b/upstream/dnscrypt.go
-index 5745977..e16bba1 100644
+index 040d277..066afd2 100644
 --- a/upstream/dnscrypt.go
 +++ b/upstream/dnscrypt.go
-@@ -1,27 +1,29 @@
- package upstream
- 
+@@ -3,7 +3,9 @@ package upstream
  import (
-+	"context"
+ 	"context"
  	"fmt"
- 	"io"
++	"github.com/AdguardTeam/dnsproxy/internal/bootstrap"
  	"log/slog"
 +	"net"
  	"net/url"
- 	"os"
  	"sync"
  	"time"
- 
-+	"github.com/AdguardTeam/dnsproxy/internal/bootstrap"
- 	"github.com/AdguardTeam/golibs/errors"
-+	"github.com/AdguardTeam/golibs/logutil/slogutil"
- 	"github.com/ameshkov/dnscrypt/v2"
-+	"github.com/ameshkov/dnsstamps"
- 	"github.com/miekg/dns"
- )
- 
- // dnsCrypt implements the [Upstream] interface for the DNSCrypt protocol.
- type dnsCrypt struct {
--	// mu protects client and serverInfo.
-+	// mu protects resolverInfo.
- 	mu *sync.RWMutex
- 
--	// client stores the DNSCrypt client properties.
--	client *dnscrypt.Client
--
- 	// resolverInfo stores the DNSCrypt server properties.
- 	resolverInfo *dnscrypt.ResolverInfo
- 
-@@ -36,6 +38,10 @@ type dnsCrypt struct {
- 
- 	// timeout is the timeout for the DNS requests.
- 	timeout time.Duration
-+
-+	// getDialer either returns an initialized dial handler or creates a
-+	// new one.
-+	getDialer DialerInitializer
- }
- 
- // newDNSCrypt returns a new DNSCrypt Upstream.
-@@ -46,29 +52,40 @@ func newDNSCrypt(addr *url.URL, opts *Options) (u *dnsCrypt) {
- 		logger:     opts.Logger,
- 		verifyCert: opts.VerifyDNSCryptCertificate,
- 		timeout:    opts.Timeout,
-+		getDialer:  newDNSCryptDialerInitializer(addr, opts),
- 	}
- }
- 
- // type check
- var _ Upstream = (*dnsCrypt)(nil)
-+var _ UpstreamWithContext = (*dnsCrypt)(nil)
- 
- // Address implements the [Upstream] interface for *dnsCrypt.
- func (p *dnsCrypt) Address() string { return p.addr.String() }
+@@ -55,7 +57,10 @@ func (p *dnsCrypt) Address() string { return p.addr.String() }
  
  // Exchange implements the [Upstream] interface for *dnsCrypt.
  func (p *dnsCrypt) Exchange(req *dns.Msg) (resp *dns.Msg, err error) {
--	resp, err = p.exchangeDNSCrypt(req)
+-	ctx := context.Background()
 +	return p.ExchangeContext(context.Background(), req)
 +}
 +
-+// ExchangeContext implements [UpstreamWithContext] for *dnsCrypt.
-+// It uses ctx both for cancellation/timeouts and to propagate per-request
-+// connection mark to the dialing path.
 +func (p *dnsCrypt) ExchangeContext(ctx context.Context, req *dns.Msg) (resp *dns.Msg, err error) {
-+	addr := p.Address()
-+	logBegin(p.logger, addr, networkUDP, req)
-+	defer func() { logFinish(p.logger, addr, networkUDP, err) }()
-+
-+	resp, err = p.exchangeDNSCrypt(ctx, req)
- 	if errors.Is(err, os.ErrDeadlineExceeded) || errors.Is(err, io.EOF) {
- 		// If request times out, it is possible that the server configuration
--		// has been changed.  It is safe to assume that the key was rotated, see
--		// https://dnscrypt.pl/2017/02/26/how-key-rotation-is-automated.
--		// Re-fetch the server certificate info for new requests to not fail.
--		_, _, err = p.resetClient()
--		if err != nil {
--			return nil, err
-+		// has been changed. Re-fetch the server certificate info using the
-+		// same ctx (and mark) to avoid leaks.
-+		if _, rerr := p.resetResolverInfo(ctx); rerr != nil {
-+			return nil, rerr
- 		}
+ 	if p.timeout > 0 {
+ 		var cancel context.CancelFunc
+ 		ctx, cancel = context.WithTimeout(ctx, p.timeout)
+@@ -111,6 +116,7 @@ func (p *dnsCrypt) exchangeDNSCrypt(ctx context.Context, req *dns.Msg) (resp *dn
  
--		return p.exchangeDNSCrypt(req)
-+		return p.exchangeDNSCrypt(ctx, req)
- 	}
+ 		tcpClient := dnscrypt.NewClient(&dnscrypt.ClientConfig{
+ 			Logger: p.logger,
++			Dialer: &net.Dialer{ControlContext: bootstrap.ControlWithMark},
+ 			Proto:  dnscrypt.ProtoTCP,
+ 		})
  
- 	return resp, err
-@@ -80,35 +97,35 @@ func (p *dnsCrypt) Close() (err error) {
- }
- 
- // exchangeDNSCrypt attempts to send the DNS query and returns the response.
--func (p *dnsCrypt) exchangeDNSCrypt(req *dns.Msg) (resp *dns.Msg, err error) {
--	var client *dnscrypt.Client
-+func (p *dnsCrypt) exchangeDNSCrypt(ctx context.Context, req *dns.Msg) (resp *dns.Msg, err error) {
- 	var resolverInfo *dnscrypt.ResolverInfo
- 	func() {
- 		p.mu.RLock()
- 		defer p.mu.RUnlock()
--
--		client, resolverInfo = p.client, p.resolverInfo
-+		resolverInfo = p.resolverInfo
- 	}()
- 
--	// Check the client and server info are set and the certificate is not
--	// expired, since any of these cases require a client reset.
--	//
--	// TODO(ameshkov):  Consider using [time.Time] for [dnscrypt.Cert.NotAfter].
-+	// Ensure resolver info is available and not expired.
- 	switch {
--	case
--		client == nil,
--		resolverInfo == nil,
-+	case resolverInfo == nil,
- 		resolverInfo.ResolverCert.NotAfter < uint32(time.Now().Unix()):
--		client, resolverInfo, err = p.resetClient()
-+		resolverInfo, err = p.resetResolverInfo(ctx)
- 		if err != nil {
--			// Don't wrap the error, because it's informative enough as is.
- 			return nil, err
- 		}
--	default:
--		// Go on.
- 	}
- 
--	resp, err = client.Exchange(req, resolverInfo)
-+	// Per-request client to carry timeouts; dialing is done via ctx-aware handler.
-+	c := &dnscrypt.Client{
-+		Timeout: p.timeout,
-+		Net:     networkUDP,
-+	}
-+
-+	resp, err = p.exchangeWithNetwork(ctx, c, resolverInfo, networkUDP, req)
-+	if err != nil {
-+		return nil, err
-+	}
-+
- 	if resp != nil && resp.Truncated {
- 		q := &req.Question[0]
- 		p.logger.Debug(
-@@ -117,9 +134,13 @@ func (p *dnsCrypt) exchangeDNSCrypt(req *dns.Msg) (resp *dns.Msg, err error) {
- 			"question", q,
- 		)
- 
--		tcpClient := &dnscrypt.Client{Timeout: p.timeout, Net: networkTCP}
--		resp, err = tcpClient.Exchange(req, resolverInfo)
-+		cTCP := &dnscrypt.Client{Timeout: p.timeout, Net: networkTCP}
-+		resp, err = p.exchangeWithNetwork(ctx, cTCP, resolverInfo, networkTCP, req)
-+		if err != nil {
-+			return nil, err
-+		}
- 	}
-+
- 	if err == nil && resp != nil && resp.Id != req.Id {
- 		err = dns.ErrId
- 	}
-@@ -127,33 +148,89 @@ func (p *dnsCrypt) exchangeDNSCrypt(req *dns.Msg) (resp *dns.Msg, err error) {
- 	return resp, err
- }
- 
--// resetClient renews the DNSCrypt client and server properties and also sets
--// those to nil on fail.
--func (p *dnsCrypt) resetClient() (client *dnscrypt.Client, ri *dnscrypt.ResolverInfo, err error) {
--	addr := p.Address()
-+// exchangeWithNetwork dials using the ctx-aware dial handler and performs
-+// a single ExchangeConn on the provided client.
-+func (p *dnsCrypt) exchangeWithNetwork(
-+	ctx context.Context,
-+	c *dnscrypt.Client,
-+	ri *dnscrypt.ResolverInfo,
-+	n network,
-+	req *dns.Msg,
-+) (*dns.Msg, error) {
-+	bootstrapDialer, err := p.getDialer()
-+	if err != nil {
-+		return nil, fmt.Errorf("getting dialer: %w", err)
-+	}
-+	conn, err := bootstrapDialer(ctx, string(n), ri.ServerAddress)
-+	if err != nil {
-+		return nil, fmt.Errorf("dialing %s: %w", n, err)
-+	}
-+	defer func() { _ = conn.Close() }()
- 
--	defer func() {
--		p.mu.Lock()
--		defer p.mu.Unlock()
-+	return c.ExchangeConn(conn, req, ri)
-+}
- 
--		p.client, p.resolverInfo = client, ri
--	}()
-+// resetResolverInfo (re)fetches DNSCrypt certificate info using ctx and stores
-+// it for subsequent requests. It strictly uses the ctx-aware dialer to avoid
-+// mark leaks.
-+func (p *dnsCrypt) resetResolverInfo(ctx context.Context) (ri *dnscrypt.ResolverInfo, err error) {
-+	addr := p.Address()
-+
-+	// Prepare a temporary client that fetches certs using ctx-aware dialing.
-+	bootstrapDialer, err := p.getDialer()
-+	if err != nil {
-+		return nil, fmt.Errorf("getting dialer: %w", err)
-+	}
-+	dialHandler := func(network, address string) (net.Conn, error) {
-+		return bootstrapDialer(ctx, network, address)
-+	}
-+	client := &dnscrypt.Client{
-+		Timeout: p.timeout,
-+		Net:     networkUDP,
-+		Dialer:  dialHandler,
-+	}
- 
--	// Use UDP for DNSCrypt upstreams by default.
--	client = &dnscrypt.Client{Timeout: p.timeout, Net: networkUDP}
- 	ri, err = client.Dial(addr)
- 	if err != nil {
--		// Trigger client and server info renewal on the next request.
--		client, ri = nil, nil
--		err = fmt.Errorf("fetching certificate info from %s: %w", addr, err)
--	} else if p.verifyCert != nil {
--		err = p.verifyCert(ri.ResolverCert)
--		if err != nil {
--			// Trigger client and server info renewal on the next request.
--			client, ri = nil, nil
--			err = fmt.Errorf("verifying certificate info from %s: %w", addr, err)
-+		return nil, fmt.Errorf("fetching certificate info from %s: %w", addr, err)
-+	}
-+	if p.verifyCert != nil {
-+		if vErr := p.verifyCert(ri.ResolverCert); vErr != nil {
-+			return nil, fmt.Errorf("verifying certificate info from %s: %w", addr, vErr)
- 		}
- 	}
- 
--	return client, ri, err
-+	p.mu.Lock()
-+	p.resolverInfo = ri
-+	p.mu.Unlock()
-+
-+	return ri, nil
-+}
-+
-+// newDNSCryptDialerInitializer creates a dialer initializer specifically for DNSCrypt
-+// that parses the stamp to extract the actual server address.
-+func newDNSCryptDialerInitializer(u *url.URL, opts *Options) DialerInitializer {
-+	var l *slog.Logger
-+	if opts.Logger != nil {
-+		l = opts.Logger.With(slogutil.KeyPrefix, "bootstrap")
-+	} else {
-+		l = slog.Default()
-+	}
-+
-+	return func() (h bootstrap.DialHandler, err error) {
-+		// Parse the DNSCrypt stamp to get the actual server address
-+		stamp, parseErr := dnsstamps.NewServerStampFromString(u.String())
-+		if parseErr != nil {
-+			return nil, fmt.Errorf("parsing dnscrypt stamp: %w", parseErr)
-+		}
-+
-+		// Use the parsed server address for dialing
-+		serverAddr := stamp.ServerAddrStr
-+		if serverAddr == "" {
-+			return nil, fmt.Errorf("empty server address in dnscrypt stamp")
-+		}
-+
-+		// Create a simple dialer for the resolved address
-+		return bootstrap.NewDialContext(opts.Timeout, l, serverAddr), nil
-+	}
- }
+@@ -140,6 +146,7 @@ func (p *dnsCrypt) resetClient(
+ 	// Use UDP for DNSCrypt upstreams by default.
+ 	client = dnscrypt.NewClient(&dnscrypt.ClientConfig{
+ 		Logger: p.logger,
++		Dialer: &net.Dialer{ControlContext: bootstrap.ControlWithMark},
+ 		Proto:  dnscrypt.ProtoUDP,
+ 	})
+ 	ri, err = client.DialContext(ctx, addr)
 diff --git a/upstream/doh.go b/upstream/doh.go
-index 239aa47..db78c66 100644
+index ac44e18..9b93a9b 100644
 --- a/upstream/doh.go
 +++ b/upstream/doh.go
-@@ -60,21 +60,33 @@ type dnsOverHTTPS struct {
+@@ -63,21 +63,33 @@ type dnsOverHTTPS struct {
  	// The Client's Transport typically has internal state (cached TCP
  	// connections), so Clients should be reused instead of created as needed.
  	// Clients are safe for concurrent use by multiple goroutines.
@@ -1196,7 +777,7 @@ index 239aa47..db78c66 100644
  	// transportH2 is an HTTP/2 transport if any.
  	transportH2 *http2.Transport
  
-@@ -127,10 +139,13 @@ func newDoH(addr *url.URL, opts *Options) (u Upstream, err error) {
+@@ -130,10 +142,13 @@ func newDoH(addr *url.URL, opts *Options) (u Upstream, err error) {
  			VerifyPeerCertificate: opts.VerifyServerCertificate,
  			VerifyConnection:      opts.VerifyConnection,
  		},
@@ -1214,22 +795,14 @@ index 239aa47..db78c66 100644
  	}
  	for _, v := range httpVersions {
  		ups.tlsConf.NextProtos = append(ups.tlsConf.NextProtos, string(v))
-@@ -151,6 +166,13 @@ func (p *dnsOverHTTPS) Address() string { return p.addrRedacted }
+@@ -154,15 +169,19 @@ func (p *dnsOverHTTPS) Address() string { return p.addrRedacted }
  
  // Exchange implements the [Upstream] interface for *dnsOverHTTPS.
  func (p *dnsOverHTTPS) Exchange(req *dns.Msg) (resp *dns.Msg, err error) {
-+	// Backward-compatible wrapper without context.
 +	return p.ExchangeContext(context.Background(), req)
 +}
 +
-+// ExchangeContext implements the [UpstreamWithContext] interface for *dnsOverHTTPS.
-+// It propagates ctx (including per-request connection mark) through dialing and HTTP request.
 +func (p *dnsOverHTTPS) ExchangeContext(ctx context.Context, req *dns.Msg) (resp *dns.Msg, err error) {
- 	// In order to maximize HTTP cache friendliness, DoH clients using media
- 	// formats that include the ID field from the DNS message header, such as
- 	// "application/dns-message", SHOULD use a DNS ID of 0 in every DNS request.
-@@ -168,13 +190,13 @@ func (p *dnsOverHTTPS) Exchange(req *dns.Msg) (resp *dns.Msg, err error) {
- 
  	// Check if there was already an active client before sending the request.
  	// We'll only attempt to re-connect if there was one.
 -	client, isCached, err := p.getClient()
@@ -1244,7 +817,7 @@ index 239aa47..db78c66 100644
  
  	// Make up to 2 attempts to re-create the HTTP client and send the request
  	// again.  There are several cases (mostly, with QUIC) where this workaround
-@@ -182,17 +204,19 @@ func (p *dnsOverHTTPS) Exchange(req *dns.Msg) (resp *dns.Msg, err error) {
+@@ -170,17 +189,19 @@ func (p *dnsOverHTTPS) Exchange(req *dns.Msg) (resp *dns.Msg, err error) {
  	// the case when the connection was closed (due to inactivity for example)
  	// AND the server refuses to open a 0-RTT connection.
  	for i := 0; isCached && p.shouldRetry(err) && i < 2; i++ {
@@ -1267,7 +840,7 @@ index 239aa47..db78c66 100644
  
  		return nil, errors.WithDeferred(err, resErr)
  	}
-@@ -207,11 +231,24 @@ func (p *dnsOverHTTPS) Close() (err error) {
+@@ -195,11 +216,24 @@ func (p *dnsOverHTTPS) Close() (err error) {
  
  	runtime.SetFinalizer(p, nil)
  
@@ -1281,45 +854,47 @@ index 239aa47..db78c66 100644
 +			p.logger.Warn("failed to close http client", "mark", mark, slogutil.KeyError, closeErr)
 +			closeErrs = append(closeErrs, closeErr)
 +		}
-+	}
-+
+ 	}
+ 
+-	return err
 +	// Clear the clients map
 +	p.clients = make(map[uint32]*http.Client)
 +
 +	if len(closeErrs) > 0 {
 +		return errors.Join(closeErrs...)
- 	}
- 
--	return err
++	}
++
 +	return nil
  }
  
  // closeClient cleans up resources used by client if necessary.  Note that this
-@@ -228,7 +265,7 @@ func (p *dnsOverHTTPS) closeClient(client *http.Client) (err error) {
- }
+@@ -217,7 +251,7 @@ func (p *dnsOverHTTPS) closeClient(client *http.Client) (err error) {
  
  // exchangeHTTPS logs the request and its result and calls exchangeHTTPSClient.
+ // client and req must not be nil.
 -func (p *dnsOverHTTPS) exchangeHTTPS(client *http.Client, req *dns.Msg) (resp *dns.Msg, err error) {
 +func (p *dnsOverHTTPS) exchangeHTTPS(ctx context.Context, client *http.Client, req *dns.Msg) (resp *dns.Msg, err error) {
  	n := networkTCP
  	if isHTTP3(client) {
  		n = networkUDP
-@@ -237,12 +274,13 @@ func (p *dnsOverHTTPS) exchangeHTTPS(client *http.Client, req *dns.Msg) (resp *d
- 	logBegin(p.logger, p.addrRedacted, n, req)
- 	defer func() { logFinish(p.logger, p.addrRedacted, n, err) }()
+@@ -238,7 +272,7 @@ func (p *dnsOverHTTPS) exchangeHTTPS(client *http.Client, req *dns.Msg) (resp *d
+ 	// See https://www.rfc-editor.org/rfc/rfc8484.html.
+ 	binary.BigEndian.PutUint16(buf, 0)
  
--	return p.exchangeHTTPSClient(client, req)
-+	return p.exchangeHTTPSClient(ctx, client, req)
- }
- 
- // exchangeHTTPSClient sends the DNS query to a DoH resolver using the specified
- // http.Client instance.
+-	resp, err = p.exchangeHTTPSClient(client, buf)
++	resp, err = p.exchangeHTTPSClient(ctx, client, buf)
+ 	if err != nil {
+ 		return nil, fmt.Errorf("exchanging: %w", err)
+ 	}
+@@ -264,6 +298,7 @@ func (p *dnsOverHTTPS) exchangeHTTPS(client *http.Client, req *dns.Msg) (resp *d
+ // http.Client instance.  buf is the packed DNS message that will be sent to the
+ // resolver.  client must not be nil.
  func (p *dnsOverHTTPS) exchangeHTTPSClient(
 +	ctx context.Context,
  	client *http.Client,
- 	req *dns.Msg,
+ 	buf []byte,
  ) (resp *dns.Msg, err error) {
-@@ -271,7 +309,7 @@ func (p *dnsOverHTTPS) exchangeHTTPSClient(
+@@ -287,7 +322,7 @@ func (p *dnsOverHTTPS) exchangeHTTPSClient(
  		RawQuery: q.Encode(),
  	}
  
@@ -1328,7 +903,7 @@ index 239aa47..db78c66 100644
  	if err != nil {
  		return nil, fmt.Errorf("creating http request to %s: %w", p.addrRedacted, err)
  	}
-@@ -343,61 +381,118 @@ func (p *dnsOverHTTPS) shouldRetry(err error) (ok bool) {
+@@ -356,61 +391,118 @@ func (p *dnsOverHTTPS) shouldRetry(err error) (ok bool) {
  	return false
  }
  
@@ -1337,8 +912,8 @@ index 239aa47..db78c66 100644
  // depending on the error we may also reset the QUIC config.
 -func (p *dnsOverHTTPS) resetClient(resetErr error) (client *http.Client, err error) {
 +func (p *dnsOverHTTPS) resetClient(ctx context.Context, resetErr error) (client *http.Client, err error) {
-+    // Get current connection mark
-+    mark, _ := bootstrap.MarkFromContext(ctx)
++	// Get current connection mark
++	mark, _ := bootstrap.MarkFromContext(ctx)
 +
  	p.clientMu.Lock()
  	defer p.clientMu.Unlock()
@@ -1360,16 +935,16 @@ index 239aa47..db78c66 100644
 +			p.logger.Warn("failed to close the old http client", "mark", mark, slogutil.KeyError, closeErr)
  		}
 +		delete(p.clients, mark)
++	}
++
++	p.logger.Debug("recreating the http client", "mark", mark, slogutil.KeyError, resetErr)
++	client, err = p.createClient(ctx)
++	if err != nil {
++		return nil, err
  	}
  
 -	p.logger.Debug("recreating the http client", slogutil.KeyError, resetErr)
 -	p.client, err = p.createClient()
-+	p.logger.Debug("recreating the http client", "mark", mark, slogutil.KeyError, resetErr)
-+    client, err = p.createClient(ctx)
-+	if err != nil {
-+		return nil, err
-+	}
-+
 +	// Store the new client for this connection mark
 +	p.clients[mark] = client
  
@@ -1424,12 +999,12 @@ index 239aa47..db78c66 100644
 +func (p *dnsOverHTTPS) resetTokenStoreForMark(mark uint32) {
 +	p.markDialMu.Lock()
 +	defer p.markDialMu.Unlock()
-+
+ 
+-	return p.quicConf
 +	if p.tokenStoresByMark == nil {
 +		p.tokenStoresByMark = map[uint32]quic.TokenStore{}
 +	}
- 
--	return p.quicConf
++
 +	p.tokenStoresByMark[mark] = newQUICTokenStore()
  }
  
@@ -1453,15 +1028,14 @@ index 239aa47..db78c66 100644
  // getClient gets or lazily initializes an HTTP client (and transport) that will
 -// be used for this DoH resolver.
 -func (p *dnsOverHTTPS) getClient() (c *http.Client, isCached bool, err error) {
--	startTime := time.Now()
 +// be used for this DoH resolver. For HTTP/3, separate clients are maintained
 +// per connection mark to prevent connection pool pollution.
 +func (p *dnsOverHTTPS) getClient(ctx context.Context) (c *http.Client, isCached bool, err error) {
-+    startTime := time.Now()
-+
-+    // Get current connection mark
-+    mark, _ := bootstrap.MarkFromContext(ctx)
+ 	startTime := time.Now()
  
++	// Get current connection mark
++	mark, _ := bootstrap.MarkFromContext(ctx)
++
  	p.clientMu.Lock()
  	defer p.clientMu.Unlock()
  
@@ -1473,22 +1047,22 @@ index 239aa47..db78c66 100644
  	}
  
  	// Timeout can be exceeded while waiting for the lock. This happens quite
-@@ -407,21 +502,27 @@ func (p *dnsOverHTTPS) getClient() (c *http.Client, isCached bool, err error) {
+@@ -420,18 +512,24 @@ func (p *dnsOverHTTPS) getClient() (c *http.Client, isCached bool, err error) {
  		return nil, false, fmt.Errorf("timeout exceeded: %s", elapsed)
  	}
  
 -	p.logger.Debug("creating a new http client")
 -	p.client, err = p.createClient()
 +	p.logger.Debug("creating a new http client", "mark", mark)
-+    client, err := p.createClient(ctx)
++	client, err := p.createClient(ctx)
 +	if err != nil {
 +		return nil, false, err
 +	}
- 
--	return p.client, false, err
++
 +	// Store the client for this connection mark
 +	p.clients[mark] = client
-+
+ 
+-	return p.client, false, err
 +	return client, false, nil
  }
  
@@ -1498,18 +1072,12 @@ index 239aa47..db78c66 100644
  // order to check whether HTTP3 is supported.
 -func (p *dnsOverHTTPS) createClient() (*http.Client, error) {
 -	transport, err := p.createTransport()
--	if err != nil {
--		return nil, fmt.Errorf("initializing http transport: %w", err)
--	}
 +func (p *dnsOverHTTPS) createClient(ctx context.Context) (*http.Client, error) {
-+    transport, err := p.createTransport(ctx)
-+    if err != nil {
-+        return nil, fmt.Errorf("initializing http transport: %w", err)
-+    }
- 
- 	client := &http.Client{
- 		Transport: transport,
-@@ -431,9 +532,7 @@ func (p *dnsOverHTTPS) createClient() (*http.Client, error) {
++	transport, err := p.createTransport(ctx)
+ 	if err != nil {
+ 		return nil, fmt.Errorf("initializing http transport: %w", err)
+ 	}
+@@ -444,9 +542,7 @@ func (p *dnsOverHTTPS) createClient() (*http.Client, error) {
  		Jar:     nil,
  	}
  
@@ -1520,21 +1088,16 @@ index 239aa47..db78c66 100644
  }
  
  // createTransport initializes an HTTP transport that will be used specifically
-@@ -442,17 +541,19 @@ func (p *dnsOverHTTPS) createClient() (*http.Client, error) {
+@@ -455,7 +551,7 @@ func (p *dnsOverHTTPS) createClient() (*http.Client, error) {
  // that this function will first attempt to establish a QUIC connection (if
  // HTTP3 is enabled in the upstream options).  If this attempt is successful,
  // it returns an HTTP3 transport, otherwise it returns the H1/H2 transport.
 -func (p *dnsOverHTTPS) createTransport() (t http.RoundTripper, err error) {
--	dialContext, err := p.getDialer()
--	if err != nil {
--		return nil, fmt.Errorf("bootstrapping %s: %w", p.addrRedacted, err)
--	}
 +func (p *dnsOverHTTPS) createTransport(ctx context.Context) (t http.RoundTripper, err error) {
-+    dialContext, err := p.getDialer()
-+    if err != nil {
-+        return nil, fmt.Errorf("bootstrapping %s: %w", p.addrRedacted, err)
-+    }
- 
+ 	dialContext, err := p.getDialer()
+ 	if err != nil {
+ 		return nil, fmt.Errorf("bootstrapping %s: %w", p.addrRedacted, err)
+@@ -464,8 +560,10 @@ func (p *dnsOverHTTPS) createTransport() (t http.RoundTripper, err error) {
  	// First, we attempt to create an HTTP3 transport.  If the probe QUIC
  	// connection is established successfully, we'll be using HTTP3 for this
  	// upstream.
@@ -1546,7 +1109,7 @@ index 239aa47..db78c66 100644
  	if err == nil {
  		p.logger.Debug("using http/3 for this upstream, quic was faster")
  
-@@ -493,14 +594,14 @@ func (p *dnsOverHTTPS) createTransport() (t http.RoundTripper, err error) {
+@@ -506,8 +604,8 @@ func (p *dnsOverHTTPS) createTransport() (t http.RoundTripper, err error) {
  }
  
  // http3Transport is a wrapper over [*http3.Transport] that tries to optimize
@@ -1556,69 +1119,8 @@ index 239aa47..db78c66 100644
 +// connection to a host instead of creating a new one all the time. It also
  // helps mitigate race issues with quic-go.
  type http3Transport struct {
--	baseTransport *http3.Transport
-+    baseTransport *http3.Transport
- 
--	closed bool
--	mu     sync.RWMutex
-+    closed bool
-+    mu     sync.RWMutex
- }
- 
- // type check
-@@ -508,22 +609,22 @@ var _ http.RoundTripper = (*http3Transport)(nil)
- 
- // RoundTrip implements the http.RoundTripper interface for *http3Transport.
- func (h *http3Transport) RoundTrip(req *http.Request) (resp *http.Response, err error) {
--	h.mu.RLock()
--	defer h.mu.RUnlock()
-+    h.mu.RLock()
-+    defer h.mu.RUnlock()
- 
--	if h.closed {
--		return nil, net.ErrClosed
--	}
-+    if h.closed {
-+        return nil, net.ErrClosed
-+    }
- 
--	// Try to use cached connection to the target host if it's available.
--	resp, err = h.baseTransport.RoundTripOpt(req, http3.RoundTripOpt{OnlyCachedConn: true})
-+    // Try to use cached connection to the target host if it's available.
-+    resp, err = h.baseTransport.RoundTripOpt(req, http3.RoundTripOpt{OnlyCachedConn: true})
- 
--	if errors.Is(err, http3.ErrNoCachedConn) {
--		// If there are no cached connection, trigger creating a new one.
--		resp, err = h.baseTransport.RoundTrip(req)
--	}
-+    if errors.Is(err, http3.ErrNoCachedConn) {
-+        // If there are no cached connection, trigger creating a new one.
-+        resp, err = h.baseTransport.RoundTrip(req)
-+    }
- 
--	return resp, err
-+    return resp, err
- }
- 
- // type check
-@@ -531,12 +632,12 @@ var _ io.Closer = (*http3Transport)(nil)
- 
- // Close implements the io.Closer interface for *http3Transport.
- func (h *http3Transport) Close() (err error) {
--	h.mu.Lock()
--	defer h.mu.Unlock()
-+    h.mu.Lock()
-+    defer h.mu.Unlock()
- 
--	h.closed = true
-+    h.closed = true
- 
--	return h.baseTransport.Close()
-+    return h.baseTransport.Close()
- }
- 
- // createTransportH3 tries to create an HTTP/3 transport for this upstream.  We
-@@ -545,14 +646,16 @@ func (h *http3Transport) Close() (err error) {
+ 	baseTransport *http3.Transport
+@@ -558,14 +656,16 @@ func (h *http3Transport) Close() (err error) {
  // parallel (one for TLS, the other one for QUIC) and if QUIC is faster it will
  // create the [*http3.Transport] instance.
  func (p *dnsOverHTTPS) createTransportH3(
@@ -1636,7 +1138,7 @@ index 239aa47..db78c66 100644
  	if err != nil {
  		return nil, err
  	}
-@@ -567,11 +670,31 @@ func (p *dnsOverHTTPS) createTransportH3(
+@@ -580,11 +680,31 @@ func (p *dnsOverHTTPS) createTransportH3(
  			tlsCfg *tls.Config,
  			cfg *quic.Config,
  		) (c *quic.Conn, err error) {
@@ -1670,46 +1172,34 @@ index 239aa47..db78c66 100644
  	}
  
  	return &http3Transport{baseTransport: rt}, nil
-@@ -581,16 +704,17 @@ func (p *dnsOverHTTPS) createTransportH3(
+@@ -594,13 +714,14 @@ func (p *dnsOverHTTPS) createTransportH3(
  // upstream.  If the test is successful it will return the address that we
  // should use to establish the QUIC connections.
  func (p *dnsOverHTTPS) probeH3(
--	tlsConfig *tls.Config,
--	dialContext bootstrap.DialHandler,
-+    ctx context.Context,
-+    tlsConfig *tls.Config,
-+    dialContext bootstrap.DialHandler,
++	ctx context.Context,
+ 	tlsConfig *tls.Config,
+ 	dialContext bootstrap.DialHandler,
  ) (addr string, err error) {
  	// We're using bootstrapped address instead of what's passed to the function
  	// it does not create an actual connection, but it helps us determine
  	// what IP is actually reachable (when there are v4/v6 addresses).
 -	rawConn, err := dialContext(context.Background(), "udp", "")
--	if err != nil {
--		return "", fmt.Errorf("failed to dial: %w", err)
--	}
-+    rawConn, err := dialContext(ctx, "udp", "")
-+    if err != nil {
-+        return "", fmt.Errorf("failed to dial: %w", err)
-+    }
- 	// It's never actually used.
- 	_ = rawConn.Close()
- 
-@@ -620,10 +744,10 @@ func (p *dnsOverHTTPS) probeH3(
- 	probeTLSCfg.VerifyConnection = nil
- 
++	rawConn, err := dialContext(ctx, "udp", "")
+ 	if err != nil {
+ 		return "", fmt.Errorf("failed to dial: %w", err)
+ 	}
+@@ -635,8 +756,8 @@ func (p *dnsOverHTTPS) probeH3(
  	// Run probeQUIC and probeTLS in parallel and see which one is faster.
--	chQUIC := make(chan error, 1)
--	chTLS := make(chan error, 1)
+ 	chQUIC := make(chan error, 1)
+ 	chTLS := make(chan error, 1)
 -	go p.probeQUIC(addr, probeTLSCfg, chQUIC)
 -	go p.probeTLS(dialContext, probeTLSCfg, chTLS)
-+    chQUIC := make(chan error, 1)
-+    chTLS := make(chan error, 1)
-+    go p.probeQUIC(ctx, addr, probeTLSCfg, chQUIC)
-+    go p.probeTLS(ctx, dialContext, probeTLSCfg, chTLS)
++	go p.probeQUIC(ctx, addr, probeTLSCfg, chQUIC)
++	go p.probeTLS(ctx, dialContext, probeTLSCfg, chTLS)
  
  	select {
  	case quicErr := <-chQUIC:
-@@ -633,7 +757,7 @@ func (p *dnsOverHTTPS) probeH3(
+@@ -646,7 +767,7 @@ func (p *dnsOverHTTPS) probeH3(
  		}
  
  		// Return immediately, QUIC was faster.
@@ -1718,114 +1208,96 @@ index 239aa47..db78c66 100644
  	case tlsErr := <-chTLS:
  		if tlsErr != nil {
  			// Return immediately, TLS failed.
-@@ -648,22 +772,45 @@ func (p *dnsOverHTTPS) probeH3(
+@@ -661,22 +782,45 @@ func (p *dnsOverHTTPS) probeH3(
  
  // probeQUIC attempts to establish a QUIC connection to the specified address.
  // We run probeQUIC and probeTLS in parallel and see which one is faster.
 -func (p *dnsOverHTTPS) probeQUIC(addr string, tlsConfig *tls.Config, ch chan error) {
--	startTime := time.Now()
--
--	t := p.timeout
--	if t == 0 {
--		t = dialTimeout
--	}
--	ctx, cancel := context.WithDeadline(context.Background(), time.Now().Add(t))
--	defer cancel()
--
--	conn, err := quic.DialAddrEarly(ctx, addr, tlsConfig, p.getQUICConfig())
--	if err != nil {
--		ch <- fmt.Errorf("opening quic connection to %s: %w", p.addrRedacted, err)
--		return
--	}
--
 +func (p *dnsOverHTTPS) probeQUIC(ctx context.Context, addr string, tlsConfig *tls.Config, ch chan error) {
-+    startTime := time.Now()
+ 	startTime := time.Now()
+ 
++	// Create marked UDP socket and use quic.Transport to ensure SO_MARK is applied.
++	pc, err := net.ListenPacket("udp", ":0")
++	if err != nil {
++		ch <- fmt.Errorf("opening UDP socket for QUIC probe to %s: %w", p.addrRedacted, err)
++		return
++	}
++	// Apply mark from ctx if present
++	if mark, ok := bootstrap.MarkFromContext(ctx); ok {
++		if err := bootstrap.SetPacketMark(pc, mark); err != nil {
++			_ = pc.Close()
++			ch <- fmt.Errorf("setting SO_MARK for QUIC probe: %w", err)
++			return
++		}
++	}
 +
-+    // Create marked UDP socket and use quic.Transport to ensure SO_MARK is applied.
-+    pc, err := net.ListenPacket("udp", ":0")
-+    if err != nil {
-+        ch <- fmt.Errorf("opening UDP socket for QUIC probe to %s: %w", p.addrRedacted, err)
-+        return
-+    }
-+    // Apply mark from ctx if present
-+    if mark, ok := bootstrap.MarkFromContext(ctx); ok {
-+        if err := bootstrap.SetPacketMark(pc, mark); err != nil {
-+            _ = pc.Close()
-+            ch <- fmt.Errorf("setting SO_MARK for QUIC probe: %w", err)
-+            return
-+        }
-+    }
-+
-+    // Deadline
-+    t := p.timeout
-+    if t == 0 {
-+        t = dialTimeout
-+    }
-+    ctx, cancel := context.WithDeadline(ctx, time.Now().Add(t))
-+    defer cancel()
-+
-+    // Resolve remote addr and dial
-+    raddr, err := net.ResolveUDPAddr("udp", addr)
-+    if err != nil {
-+        _ = pc.Close()
-+        ch <- fmt.Errorf("resolving UDP addr for QUIC probe: %w", err)
-+        return
-+    }
++	// Deadline
+ 	t := p.timeout
+ 	if t == 0 {
+ 		t = dialTimeout
+ 	}
+-	ctx, cancel := context.WithDeadline(context.Background(), time.Now().Add(t))
++	ctx, cancel := context.WithDeadline(ctx, time.Now().Add(t))
+ 	defer cancel()
+ 
+-	conn, err := quic.DialAddrEarly(ctx, addr, tlsConfig, p.getQUICConfig())
++	// Resolve remote addr and dial
++	raddr, err := net.ResolveUDPAddr("udp", addr)
++	if err != nil {
++		_ = pc.Close()
++		ch <- fmt.Errorf("resolving UDP addr for QUIC probe: %w", err)
++		return
++	}
 +	mark, _ := bootstrap.MarkFromContext(ctx)
 +	conn, err := quic.DialEarly(ctx, pc, raddr, tlsConfig, p.quicConfigForMark(mark))
-+    if err != nil {
-+        ch <- fmt.Errorf("opening quic connection to %s: %w", p.addrRedacted, err)
-+        return
-+    }
+ 	if err != nil {
+ 		ch <- fmt.Errorf("opening quic connection to %s: %w", p.addrRedacted, err)
+ 		return
+ 	}
+-
  	// Ignore the error since there's no way we can use it for anything useful.
  	_ = conn.CloseWithError(QUICCodeNoError, "")
  
-@@ -675,17 +822,32 @@ func (p *dnsOverHTTPS) probeQUIC(addr string, tlsConfig *tls.Config, ch chan err
+@@ -688,17 +832,32 @@ func (p *dnsOverHTTPS) probeQUIC(addr string, tlsConfig *tls.Config, ch chan err
  
  // probeTLS attempts to establish a TLS connection to the specified address. We
  // run probeQUIC and probeTLS in parallel and see which one is faster.
 -func (p *dnsOverHTTPS) probeTLS(dialContext bootstrap.DialHandler, tlsConfig *tls.Config, ch chan error) {
--	startTime := time.Now()
++func (p *dnsOverHTTPS) probeTLS(ctx context.Context, dialContext bootstrap.DialHandler, tlsConfig *tls.Config, ch chan error) {
+ 	startTime := time.Now()
 -
 -	conn, err := tlsDial(dialContext, tlsConfig)
--	if err != nil {
--		ch <- fmt.Errorf("opening TLS connection: %w", err)
--		return
--	}
--
++	// Dial TCP with context-aware dialer to keep mark.
++	rawConn, err := dialContext(ctx, networkTCP, "")
+ 	if err != nil {
+ 		ch <- fmt.Errorf("opening TLS connection: %w", err)
+ 		return
+ 	}
+ 
 -	// Ignore the error since there's no way we can use it for anything useful.
 -	_ = conn.Close()
-+func (p *dnsOverHTTPS) probeTLS(ctx context.Context, dialContext bootstrap.DialHandler, tlsConfig *tls.Config, ch chan error) {
-+    startTime := time.Now()
-+    // Dial TCP with context-aware dialer to keep mark.
-+    rawConn, err := dialContext(ctx, networkTCP, "")
-+    if err != nil {
-+        ch <- fmt.Errorf("opening TLS connection: %w", err)
-+        return
-+    }
-+
-+    // Wrap into TLS and perform handshake with deadline.
-+    t := p.timeout
-+    if t == 0 {
-+        t = dialTimeout
-+    }
-+    tlsConn := tls.Client(rawConn, tlsConfig)
-+    if err = tlsConn.SetDeadline(time.Now().Add(t)); err != nil {
-+        _ = rawConn.Close()
-+        ch <- fmt.Errorf("setting TLS deadline: %w", err)
-+        return
-+    }
-+    if err = tlsConn.Handshake(); err != nil {
-+        _ = tlsConn.Close()
-+        ch <- fmt.Errorf("TLS handshake: %w", err)
-+        return
-+    }
-+    _ = tlsConn.Close()
++	// Wrap into TLS and perform handshake with deadline.
++	t := p.timeout
++	if t == 0 {
++		t = dialTimeout
++	}
++	tlsConn := tls.Client(rawConn, tlsConfig)
++	if err = tlsConn.SetDeadline(time.Now().Add(t)); err != nil {
++		_ = rawConn.Close()
++		ch <- fmt.Errorf("setting TLS deadline: %w", err)
++		return
++	}
++	if err = tlsConn.Handshake(); err != nil {
++		_ = tlsConn.Close()
++		ch <- fmt.Errorf("TLS handshake: %w", err)
++		return
++	}
++	_ = tlsConn.Close()
  
  	ch <- nil
  
 diff --git a/upstream/doq.go b/upstream/doq.go
-index f0ec7bb..5cb1530 100644
+index 604b663..183dea8 100644
 --- a/upstream/doq.go
 +++ b/upstream/doq.go
 @@ -11,9 +11,11 @@ import (
@@ -2233,7 +1705,7 @@ index f0ec7bb..5cb1530 100644
  		// A timeout that could happen when the server has been restarted.
  		return true
 diff --git a/upstream/dot.go b/upstream/dot.go
-index 0d7c3ab..1201d40 100644
+index a4d7c29..c191467 100644
 --- a/upstream/dot.go
 +++ b/upstream/dot.go
 @@ -23,6 +23,12 @@ import (
@@ -2268,7 +1740,7 @@ index 0d7c3ab..1201d40 100644
  }
  
  // newDoT returns the DNS-over-TLS Upstream.
-@@ -75,6 +82,7 @@ func newDoT(addr *url.URL, opts *Options) (ups Upstream, err error) {
+@@ -81,6 +88,7 @@ func newDoT(addr *url.URL, opts *Options) (ups Upstream, err error) {
  		},
  		connsMu: &sync.Mutex{},
  		logger:  opts.Logger,
@@ -2276,7 +1748,7 @@ index 0d7c3ab..1201d40 100644
  	}
  
  	runtime.SetFinalizer(tlsUps, (*dnsOverTLS).Close)
-@@ -84,18 +92,26 @@ func newDoT(addr *url.URL, opts *Options) (ups Upstream, err error) {
+@@ -90,18 +98,26 @@ func newDoT(addr *url.URL, opts *Options) (ups Upstream, err error) {
  
  // type check
  var _ Upstream = (*dnsOverTLS)(nil)
@@ -2304,7 +1776,7 @@ index 0d7c3ab..1201d40 100644
  	if err != nil {
  		return nil, fmt.Errorf("getting conn to %s: %w", p.addr, err)
  	}
-@@ -109,8 +125,8 @@ func (p *dnsOverTLS) Exchange(req *dns.Msg) (reply *dns.Msg, err error) {
+@@ -115,8 +131,8 @@ func (p *dnsOverTLS) Exchange(req *dns.Msg) (reply *dns.Msg, err error) {
  		err = errors.WithDeferred(err, conn.Close())
  		p.logger.Debug("dot got bad conn from pool", "addr", p.addr, slogutil.KeyError, err)
  
@@ -2315,7 +1787,7 @@ index 0d7c3ab..1201d40 100644
  		if err != nil {
  			return nil, fmt.Errorf(
  				"dialing %s: connecting to %s: %w",
-@@ -126,7 +142,7 @@ func (p *dnsOverTLS) Exchange(req *dns.Msg) (reply *dns.Msg, err error) {
+@@ -132,7 +148,7 @@ func (p *dnsOverTLS) Exchange(req *dns.Msg) (reply *dns.Msg, err error) {
  		}
  	}
  
@@ -2324,7 +1796,7 @@ index 0d7c3ab..1201d40 100644
  
  	return reply, nil
  }
-@@ -139,10 +155,12 @@ func (p *dnsOverTLS) Close() (err error) {
+@@ -145,10 +161,12 @@ func (p *dnsOverTLS) Close() (err error) {
  	defer p.connsMu.Unlock()
  
  	var closeErrs []error
@@ -2341,7 +1813,7 @@ index 0d7c3ab..1201d40 100644
  		}
  	}
  
-@@ -150,25 +168,33 @@ func (p *dnsOverTLS) Close() (err error) {
+@@ -156,25 +174,33 @@ func (p *dnsOverTLS) Close() (err error) {
  }
  
  // conn returns the first available connection from the pool if there is any, or
@@ -2380,7 +1852,7 @@ index 0d7c3ab..1201d40 100644
  
  	err = conn.SetDeadline(time.Now().Add(dialTimeout))
  	if err != nil {
-@@ -184,11 +210,21 @@ func (p *dnsOverTLS) conn(h bootstrap.DialHandler) (conn net.Conn, err error) {
+@@ -190,11 +216,21 @@ func (p *dnsOverTLS) conn(h bootstrap.DialHandler) (conn net.Conn, err error) {
  	return conn, nil
  }
  
@@ -2404,7 +1876,7 @@ index 0d7c3ab..1201d40 100644
  }
  
  // exchangeWithConn tries to exchange the query using conn.
-@@ -217,10 +253,10 @@ func (p *dnsOverTLS) exchangeWithConn(conn net.Conn, req *dns.Msg) (reply *dns.M
+@@ -223,10 +259,10 @@ func (p *dnsOverTLS) exchangeWithConn(conn net.Conn, req *dns.Msg) (reply *dns.M
  
  // tlsDial is basically the same as tls.DialWithDialer, but we will call our own
  // dialContext function to get connection.
@@ -2554,10 +2026,10 @@ index a2c3c49..45901f1 100644
 +	}
 +}
 diff --git a/upstream/plain.go b/upstream/plain.go
-index eb932a6..e4a68de 100644
+index a7036e0..e005a24 100644
 --- a/upstream/plain.go
 +++ b/upstream/plain.go
-@@ -71,6 +71,7 @@ func newPlain(addr *url.URL, opts *Options) (u *plainDNS, err error) {
+@@ -70,6 +70,7 @@ func newPlain(addr *url.URL, opts *Options) (u *plainDNS, err error) {
  
  // type check
  var _ Upstream = &plainDNS{}
@@ -2565,7 +2037,7 @@ index eb932a6..e4a68de 100644
  
  // Address implements the [Upstream] interface for *plainDNS.
  func (p *plainDNS) Address() string {
-@@ -84,9 +85,10 @@ func (p *plainDNS) Address() string {
+@@ -83,9 +84,10 @@ func (p *plainDNS) Address() string {
  	}
  }
  
@@ -2577,76 +2049,16 @@ index eb932a6..e4a68de 100644
  	network network,
  	dial bootstrap.DialHandler,
  	req *dns.Msg,
-@@ -95,21 +97,22 @@ func (p *plainDNS) dialExchange(
- 	client := &dns.Client{Timeout: p.timeout}
+@@ -103,8 +105,6 @@ func (p *plainDNS) dialExchange(
  
- 	conn := &dns.Conn{}
--	if network == networkUDP {
--		conn.UDPSize = dns.MinMsgSize
--	}
-+	upstreamReq := setRequestForNetwork(req, conn, network)
-+	defer func() {
-+		if resp != nil {
-+			resp.Id = req.Id
-+		}
-+	}()
- 
--	logBegin(p.logger, addr, network, req)
-+	logBegin(p.logger, addr, network, upstreamReq)
+ 	logBegin(p.logger, addr, network, upstreamReq)
  	defer func() { logFinish(p.logger, addr, network, err) }()
 -
 -	ctx := context.Background()
  	conn.Conn, err = dial(ctx, network, "")
  	if err != nil {
  		return nil, fmt.Errorf("dialing %s over %s: %w", p.addr.Host, network, err)
- 	}
- 	defer func(c net.Conn) { err = errors.WithDeferred(err, c.Close()) }(conn.Conn)
- 
--	resp, _, err = client.ExchangeWithConn(req, conn)
-+	resp, _, err = client.ExchangeWithConn(upstreamReq, conn)
- 	if isExpectedConnErr(err) {
- 		conn.Conn, err = dial(ctx, network, "")
- 		if err != nil {
-@@ -117,14 +120,36 @@ func (p *plainDNS) dialExchange(
- 		}
- 		defer func(c net.Conn) { err = errors.WithDeferred(err, c.Close()) }(conn.Conn)
- 
--		resp, _, err = client.ExchangeWithConn(req, conn)
-+		resp, _, err = client.ExchangeWithConn(upstreamReq, conn)
- 	}
- 
- 	if err != nil {
- 		return resp, fmt.Errorf("exchanging with %s over %s: %w", addr, network, err)
- 	}
- 
--	return resp, validatePlainResponse(req, resp)
-+	return resp, validatePlainResponse(upstreamReq, resp)
-+}
-+
-+// setRequestForNetwork sets connection options in conn and overrides the
-+// upstream request, if necessary, depending on network.  If network is
-+// [networkUDP] and orig has a zero ID, req is a copy of orig with a new ID to
-+// increase entropy (GHSA-xgx4-4h9w-53pv / CVE-2026-47703).
-+// network must be either [networkUDP] or [networkTCP].  orig and conn must not
-+// be nil.
-+func setRequestForNetwork(orig *dns.Msg, conn *dns.Conn, network network) (req *dns.Msg) {
-+	req = orig
-+	if network != networkUDP {
-+		return req
-+	}
-+
-+	conn.UDPSize = dns.MinMsgSize
-+
-+	if orig.Id == 0 {
-+		req = orig.Copy()
-+		req.Id = dns.Id()
-+	}
-+
-+	return req
- }
- 
- // isExpectedConnErr returns true if the error is expected.  In this case,
-@@ -137,6 +162,13 @@ func isExpectedConnErr(err error) (is bool) {
+@@ -160,6 +160,13 @@ func isExpectedConnErr(err error) (is bool) {
  
  // Exchange implements the [Upstream] interface for *plainDNS.
  func (p *plainDNS) Exchange(req *dns.Msg) (resp *dns.Msg, err error) {
@@ -2660,7 +2072,7 @@ index eb932a6..e4a68de 100644
  	dial, err := p.getDialer()
  	if err != nil {
  		// Don't wrap the error since it's informative enough as is.
-@@ -145,7 +177,7 @@ func (p *plainDNS) Exchange(req *dns.Msg) (resp *dns.Msg, err error) {
+@@ -168,7 +175,7 @@ func (p *plainDNS) Exchange(req *dns.Msg) (resp *dns.Msg, err error) {
  
  	addr := p.Address()
  
@@ -2669,7 +2081,7 @@ index eb932a6..e4a68de 100644
  	if p.net != networkUDP {
  		// The network is already TCP.
  		return resp, err
-@@ -164,7 +196,7 @@ func (p *plainDNS) Exchange(req *dns.Msg) (resp *dns.Msg, err error) {
+@@ -187,7 +194,7 @@ func (p *plainDNS) Exchange(req *dns.Msg) (resp *dns.Msg, err error) {
  			slogutil.KeyError, err,
  		)
  
@@ -2678,7 +2090,7 @@ index eb932a6..e4a68de 100644
  	} else if resp.Truncated {
  		// Fallback to TCP on truncated responses.
  		p.logger.Debug(
-@@ -173,7 +205,7 @@ func (p *plainDNS) Exchange(req *dns.Msg) (resp *dns.Msg, err error) {
+@@ -196,7 +203,7 @@ func (p *plainDNS) Exchange(req *dns.Msg) (resp *dns.Msg, err error) {
  			"addr", addr,
  		)
  
@@ -2688,10 +2100,10 @@ index eb932a6..e4a68de 100644
  
  	// There is either no error or the error isn't related to the received
 diff --git a/upstream/upstream.go b/upstream/upstream.go
-index 730e8d2..be9e4fb 100644
+index 97e6b6d..93ebb04 100644
 --- a/upstream/upstream.go
 +++ b/upstream/upstream.go
-@@ -45,6 +45,22 @@ type Upstream interface {
+@@ -46,6 +46,22 @@ type Upstream interface {
  	io.Closer
  }
  
@@ -2714,6 +2126,3 @@ index 730e8d2..be9e4fb 100644
  // QUICTracer creates [qlogwriter.Trace] instances for QUIC connection tracing.
  type QUICTracer interface {
  	// TraceForConnection creates a [qlogwriter.Trace] specific for a given
--- 
-2.34.1
-
