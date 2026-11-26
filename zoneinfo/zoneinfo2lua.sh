@@ -69,6 +69,7 @@ generate_link_tab() {
 generate_zoneinfo_tab() {
     declare -A zonename_groups
     while IFS=$'\t' read -r zonename1 zonename2; do
+        [[ "$zonename2" == "ROC" ]] && continue
         if [[ -n "$zonename1" && -n "$zonename2" ]]; then
             if [[ -z "${zonename_groups[$zonename1]}" ]]; then
                 zonename_groups[$zonename1]="'$zonename2'"
