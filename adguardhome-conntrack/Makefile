@@ -7,7 +7,7 @@ include $(TOPDIR)/rules.mk
 
 PKG_NAME:=adguardhome-conntrack
 PKG_VERSION:=0.107.80
-PKG_RELEASE:=1
+PKG_RELEASE:=2
 
 PKG_SOURCE:=$(PKG_NAME)-$(PKG_VERSION).tar.gz
 PKG_SOURCE_URL:=https://codeload.github.com/AdguardTeam/AdGuardHome/tar.gz/v$(PKG_VERSION)?
@@ -57,8 +57,7 @@ endif
 
 include $(INCLUDE_DIR)/package.mk
 include ../golang/golang-package.mk
-# Older SDKs pin GOTOOLCHAIN=local. Select the toolchain required by v0.107.80.
-GO_PKG_BUILD_VARS += GOTOOLCHAIN=go1.27.3 GOFLAGS=-buildvcs=false
+GO_PKG_BUILD_VARS += GOFLAGS=-buildvcs=false
 
 define Package/$(PKG_NAME)
 	SECTION:=net
@@ -97,22 +96,22 @@ $(eval $(call Download,frontend))
 define Build/Prepare
 	$(call Build/Prepare/Default)
 	tar -xzf $(DL_DIR)/$(FRONTEND_FILE) -C $(PKG_BUILD_DIR)
-	rm -rf $(PKG_BUILD_DIR)/../dnsproxy
-	mkdir -p $(PKG_BUILD_DIR)/../dnsproxy
-	$(TAR) -xzf $(DL_DIR)/$(DNSPROXY_SOURCE) -C $(PKG_BUILD_DIR)/../dnsproxy --strip-components=1
-	cd $(PKG_BUILD_DIR)/../dnsproxy && patch -p1 < $(CURDIR)/patches-dnsproxy/0001-upstream-dns-query-mark-sync-with-downstream-connect.patch
-	cd $(PKG_BUILD_DIR)/../dnsproxy && \
-		GOPROXY=$(GO_MOD_PROXY) GOSUMDB=$(GO_MOD_SUMDB) go get github.com/vishvananda/netlink@v1.3.1 && \
-		GOPROXY=$(GO_MOD_PROXY) GOSUMDB=$(GO_MOD_SUMDB) go mod tidy
-	rm -rf $(PKG_BUILD_DIR)/../dnscrypt
-	mkdir -p $(PKG_BUILD_DIR)/../dnscrypt
-	$(TAR) -xzf $(DL_DIR)/$(DNSCRYPT_SOURCE) -C $(PKG_BUILD_DIR)/../dnscrypt --strip-components=1
-	cd $(PKG_BUILD_DIR)/../dnscrypt && patch -p1 < $(CURDIR)/patches-dnscrypt/0001-support-setting-upstream-query-mark-for-vpn-policy.patch
+	rm -rf $(PKG_BUILD_DIR)/gl-deps/dnsproxy
+	mkdir -p $(PKG_BUILD_DIR)/gl-deps/dnsproxy
+	$(TAR) -xzf $(DL_DIR)/$(DNSPROXY_SOURCE) -C $(PKG_BUILD_DIR)/gl-deps/dnsproxy --strip-components=1
+	cd $(PKG_BUILD_DIR)/gl-deps/dnsproxy && patch -p1 < $(CURDIR)/patches-dnsproxy/0001-upstream-dns-query-mark-sync-with-downstream-connect.patch
+	cd $(PKG_BUILD_DIR)/gl-deps/dnsproxy && \
+		GOPROXY=$(GO_MOD_PROXY) GOSUMDB=$(GO_MOD_SUMDB) $(GO_PKG_BUILD_VARS) $(STAGING_DIR_HOSTPKG)/bin/go get github.com/vishvananda/netlink@v1.3.1 && \
+		GOPROXY=$(GO_MOD_PROXY) GOSUMDB=$(GO_MOD_SUMDB) $(GO_PKG_BUILD_VARS) $(STAGING_DIR_HOSTPKG)/bin/go mod tidy
+	rm -rf $(PKG_BUILD_DIR)/gl-deps/dnscrypt
+	mkdir -p $(PKG_BUILD_DIR)/gl-deps/dnscrypt
+	$(TAR) -xzf $(DL_DIR)/$(DNSCRYPT_SOURCE) -C $(PKG_BUILD_DIR)/gl-deps/dnscrypt --strip-components=1
+	cd $(PKG_BUILD_DIR)/gl-deps/dnscrypt && patch -p1 < $(CURDIR)/patches-dnscrypt/0001-support-setting-upstream-query-mark-for-vpn-policy.patch
 	cd $(PKG_BUILD_DIR) && \
-		go mod edit -replace=github.com/AdguardTeam/dnsproxy=../dnsproxy && \
-		go mod edit -replace=github.com/AdguardTeam/dnscrypt=../dnscrypt && \
-		GOPROXY=$(GO_MOD_PROXY) GOSUMDB=$(GO_MOD_SUMDB) go get github.com/vishvananda/netlink@v1.3.1 && \
-		GOPROXY=$(GO_MOD_PROXY) GOSUMDB=$(GO_MOD_SUMDB) go mod tidy
+		$(GO_PKG_BUILD_VARS) $(STAGING_DIR_HOSTPKG)/bin/go mod edit -replace=github.com/AdguardTeam/dnsproxy=./gl-deps/dnsproxy && \
+		$(GO_PKG_BUILD_VARS) $(STAGING_DIR_HOSTPKG)/bin/go mod edit -replace=github.com/AdguardTeam/dnscrypt=./gl-deps/dnscrypt && \
+		GOPROXY=$(GO_MOD_PROXY) GOSUMDB=$(GO_MOD_SUMDB) $(GO_PKG_BUILD_VARS) $(STAGING_DIR_HOSTPKG)/bin/go get github.com/vishvananda/netlink@v1.3.1 && \
+		GOPROXY=$(GO_MOD_PROXY) GOSUMDB=$(GO_MOD_SUMDB) $(GO_PKG_BUILD_VARS) $(STAGING_DIR_HOSTPKG)/bin/go mod tidy
 endef
 
 define Build/Compile
