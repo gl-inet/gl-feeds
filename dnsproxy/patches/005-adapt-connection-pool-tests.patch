@@ -1,0 +1,127 @@
+Subject: [PATCH] Adapt upstream tests to per-mark connection pools
+
+diff --git a/upstream/doh_internal_test.go b/upstream/doh_internal_test.go
+index a358b86..6b00e3b 100644
+--- a/upstream/doh_internal_test.go
++++ b/upstream/doh_internal_test.go
+@@ -103,7 +103,7 @@ func TestUpstreamDoH(t *testing.T) {
+ 			doh := testutil.RequireTypeAssert[*dnsOverHTTPS](t, u)
+ 
+ 			// Trigger re-connection.
+-			doh.client = nil
++			delete(doh.clients, 0)
+ 
+ 			// Force it to establish the connection again.
+ 			checkUpstream(t, u, address)
+@@ -300,10 +300,10 @@ func TestUpstreamDoH_0RTT(t *testing.T) {
+ 		uh.clientMu.Lock()
+ 		defer uh.clientMu.Unlock()
+ 
+-		err = uh.closeClient(uh.client)
++		err = uh.closeClient(uh.clients[0])
+ 		require.NoError(t, err)
+ 
+-		uh.client = nil
++		delete(uh.clients, 0)
+ 	}()
+ 
+ 	// Trigger second connection.
+diff --git a/upstream/doq_internal_test.go b/upstream/doq_internal_test.go
+index 2add53b..8740595 100644
+--- a/upstream/doq_internal_test.go
++++ b/upstream/doq_internal_test.go
+@@ -52,10 +52,10 @@ func TestDNSOverQUIC(t *testing.T) {
+ 		checkUpstream(t, u, address)
+ 
+ 		if conn == nil {
+-			conn = uq.conn
++			conn = uq.conns[0]
+ 		} else {
+ 			// This way we test that the connection is properly reused.
+-			require.Equal(t, conn, uq.conn)
++			require.Equal(t, conn, uq.conns[0])
+ 		}
+ 	}
+ 
+@@ -210,10 +210,10 @@ func TestDNSOverQUIC_0RTT(t *testing.T) {
+ 		uq.connMu.Lock()
+ 		defer uq.connMu.Unlock()
+ 
+-		err = uq.conn.CloseWithError(QUICCodeNoError, "")
++		err = uq.conns[0].CloseWithError(QUICCodeNoError, "")
+ 		require.NoError(t, err)
+ 
+-		uq.conn = nil
++		delete(uq.conns, 0)
+ 	}()
+ 
+ 	// Trigger second connection.
+diff --git a/upstream/dot_internal_test.go b/upstream/dot_internal_test.go
+index 6bc26c5..e3ea01d 100644
+--- a/upstream/dot_internal_test.go
++++ b/upstream/dot_internal_test.go
+@@ -1,6 +1,7 @@
+ package upstream
+ 
+ import (
++	"context"
+ 	"crypto/tls"
+ 	"crypto/x509"
+ 	"fmt"
+@@ -117,8 +118,8 @@ func TestUpstream_dnsOverTLS_poolReconnect(t *testing.T) {
+ 	requireResponse(t, req, reply)
+ 
+ 	// Now let's close the pooled connection.
+-	require.Len(t, p.conns, 1)
+-	conn := p.conns[0]
++	require.Len(t, p.conns[0], 1)
++	conn := p.conns[0][0].Conn
+ 	require.NoError(t, conn.Close())
+ 
+ 	// Send the second test message.
+@@ -128,8 +129,8 @@ func TestUpstream_dnsOverTLS_poolReconnect(t *testing.T) {
+ 	requireResponse(t, req, reply)
+ 
+ 	// Now assert that the number of connections in the pool is not changed.
+-	require.Len(t, p.conns, 1)
+-	assert.NotSame(t, conn, p.conns[0])
++	require.Len(t, p.conns[0], 1)
++	assert.NotSame(t, conn, p.conns[0][0].Conn)
+ 
+ 	// Check that the session was resumed on the last attempt.
+ 	assert.True(t, lastState.DidResume)
+@@ -161,13 +162,13 @@ func TestUpstream_dnsOverTLS_poolDeadline(t *testing.T) {
+ 	p := testutil.RequireTypeAssert[*dnsOverTLS](t, u)
+ 
+ 	// Now let's get connection from the pool and use it again.
+-	require.Len(t, p.conns, 1)
+-	conn := p.conns[0]
++	require.Len(t, p.conns[0], 1)
++	conn := p.conns[0][0].Conn
+ 
+ 	dialHandler, err := p.getDialer()
+ 	require.NoError(t, err)
+ 
+-	usedConn, err := p.conn(dialHandler)
++	usedConn, err := p.conn(context.Background(), dialHandler)
+ 	require.NoError(t, err)
+ 	require.Same(t, usedConn, conn)
+ 
+@@ -179,13 +180,13 @@ func TestUpstream_dnsOverTLS_poolDeadline(t *testing.T) {
+ 	err = conn.SetDeadline(time.Now().Add(10 * time.Hour))
+ 	require.NoError(t, err)
+ 
+-	p.putBack(conn)
++	p.putBack(context.Background(), conn)
+ 
+ 	// Get connection from the pool and reuse it.
+-	require.Len(t, p.conns, 1)
+-	conn = p.conns[0]
++	require.Len(t, p.conns[0], 1)
++	conn = p.conns[0][0].Conn
+ 
+-	usedConn, err = p.conn(dialHandler)
++	usedConn, err = p.conn(context.Background(), dialHandler)
+ 	require.NoError(t, err)
+ 	require.Same(t, usedConn, conn)
+ 
