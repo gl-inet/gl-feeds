@@ -1,7 +1,8 @@
-From cb47bd03caffe7e565e9cc8c3654513376ed970d Mon Sep 17 00:00:00 2001
+From 3121d4e3af7ba18aa115e94332d4bb166f7a3013 Mon Sep 17 00:00:00 2001
 From: Dongming Han <handongming@gl-inet.com>
-Date: Mon, 23 Nov 2026 17:35:31 +0800
-Subject: [PATCH] 0001-upstream-dns-query-mark-sync-with-downstream-connect
+Date: Mon, 7 Dec 2026 12:35:03 +0800
+Subject: [PATCH] dnsproxy: preserve golden conntrack and per-mark upstream
+ behavior
 
 ---
  fastip/fastest.go                          |  77 +++---
@@ -9,21 +10,21 @@ Subject: [PATCH] 0001-upstream-dns-query-mark-sync-with-downstream-connect
  internal/bootstrap/bootstrap_mark_linux.go |  19 ++
  internal/bootstrap/bootstrap_mark_stub.go  |  12 +
  proxy/config.go                            |   4 +
- proxy/conntrack_linux.go                   |  68 +++++
+ proxy/conntrack_linux.go                   | 123 +++++++++
  proxy/conntrack_stub.go                    |  17 ++
  proxy/dns64.go                             |   4 +-
  proxy/dnscontext.go                        |   3 +
  proxy/exchange.go                          |  13 +-
- proxy/proxy.go                             |  64 ++++-
+ proxy/proxy.go                             |  60 +++-
  proxy/stats.go                             |  15 +
- upstream/dnscrypt.go                       |   9 +-
+ upstream/dnscrypt.go                       | 193 +++++++++----
  upstream/doh.go                            | 303 ++++++++++++++++-----
  upstream/doq.go                            | 256 +++++++++++++----
  upstream/dot.go                            |  76 ++++--
  upstream/parallel.go                       | 107 ++++++++
  upstream/plain.go                          |  19 +-
  upstream/upstream.go                       |  16 ++
- 19 files changed, 976 insertions(+), 198 deletions(-)
+ 19 files changed, 1156 insertions(+), 253 deletions(-)
  create mode 100644 internal/bootstrap/bootstrap_mark_linux.go
  create mode 100644 internal/bootstrap/bootstrap_mark_stub.go
  create mode 100644 proxy/conntrack_linux.go
@@ -323,67 +324,113 @@ index a56a504..5a27357 100644
  // PendingRequestsConfig is the configuration for tracking identical requests.
 diff --git a/proxy/conntrack_linux.go b/proxy/conntrack_linux.go
 new file mode 100644
-index 0000000..53d930f
+index 0000000..10c5364
 --- /dev/null
 +++ b/proxy/conntrack_linux.go
-@@ -0,0 +1,68 @@
+@@ -0,0 +1,123 @@
 +//go:build linux
 +
 +package proxy
 +
 +import (
-+	"encoding/binary"
 +	"fmt"
++	"log"
 +	"net"
++	"sync"
 +	"syscall"
 +
-+	"github.com/vishvananda/netlink/nl"
-+	"golang.org/x/sys/unix"
++	ct "github.com/florianl/go-conntrack"
 +)
 +
-+// getConnMark performs one CT_GET lookup for the inbound DNS flow. The
-+// kernel can send a multipart-flagged flow followed by an ACK without DONE.
-+func (p *Proxy) getConnMark(local, remote net.IP, localPort, remotePort uint16, proto uint8) (uint32, error) {
++var (
++	nfct       *ct.Nfct
++	nfctOnce   sync.Once
++	nfctError  error
++	nfctMutex  sync.Mutex // protects access to nfct
++)
++
++// initConntrack initializes the conntrack connection
++func initConntrack() error {
++	nfctOnce.Do(func() {
++		// create a logger for debugging
++		logger := log.New(log.Writer(), "conntrack: ", log.LstdFlags)
++		var err error
++		nfct, err = ct.Open(&ct.Config{
++			Logger: logger,
++		})
++		if err != nil {
++			nfctError = fmt.Errorf("failed to open conntrack: %v", err)
++		}
++	})
++	return nfctError
++}
++
++// getIPv4 returns the IPv4 address if the IP is IPv4 or IPv4-mapped IPv6
++func getIPv4(ip net.IP) net.IP {
++	if v4 := ip.To4(); v4 != nil {
++		return v4
++	}
++	return nil
++}
++
++// getConnMark is a helper function that returns the mark of a connection.
++// When EnableConntrack is true, it returns an error if mark retrieval fails.
++func (p *Proxy) getConnMark(src, dst net.IP, srcPort, dstPort uint16, proto uint8) (uint32, error) {
 +	if !p.EnableConntrack {
 +		return 0, nil
 +	}
-+	family, srcType, dstType := unix.AF_INET6, nl.CTA_IP_V6_SRC, nl.CTA_IP_V6_DST
-+	if remote.To4() != nil {
-+		family, srcType, dstType = unix.AF_INET, nl.CTA_IP_V4_SRC, nl.CTA_IP_V4_DST
-+		local, remote = local.To4(), remote.To4()
++
++	if err := initConntrack(); err != nil {
++		log.Printf("Failed to init conntrack: %v", err)
++		return 0, fmt.Errorf("conntrack initialization failed: %w", err)
 +	}
-+	req := nl.NewNetlinkRequest(unix.NFNL_SUBSYS_CTNETLINK<<8|nl.IPCTNL_MSG_CT_GET, unix.NLM_F_ACK)
-+	req.AddData(&nl.Nfgenmsg{NfgenFamily: uint8(family)})
-+	tuple := nl.NewRtAttr(unix.NLA_F_NESTED|nl.CTA_TUPLE_ORIG, nil)
-+	ip := tuple.AddRtAttr(unix.NLA_F_NESTED|nl.CTA_TUPLE_IP, nil)
-+	ip.AddRtAttr(srcType, remote)
-+	ip.AddRtAttr(dstType, local)
-+	transport := tuple.AddRtAttr(unix.NLA_F_NESTED|nl.CTA_TUPLE_PROTO, nil)
-+	transport.AddRtAttr(nl.CTA_PROTO_NUM, []byte{proto})
-+	transport.AddRtAttr(nl.CTA_PROTO_SRC_PORT, nl.BEUint16Attr(remotePort))
-+	transport.AddRtAttr(nl.CTA_PROTO_DST_PORT, nl.BEUint16Attr(localPort))
-+	req.AddData(tuple)
-+	msgs, err := req.Execute(unix.NETLINK_NETFILTER, 0)
++
++	nfctMutex.Lock()
++	defer nfctMutex.Unlock()
++
++	// if it's an IPv6 any address (::), try to use the peer's address family
++	if src.Equal(net.IPv6unspecified) && getIPv4(dst) != nil {
++		src = net.IPv4zero // use 0.0.0.0
++	}
++
++	// determine address family
++	family := ct.IPv6
++	if getIPv4(dst) != nil {
++		family = ct.IPv4
++	}
++
++	// create query conditions
++	match := ct.Con{
++		Origin: &ct.IPTuple{
++			Src: &src,
++			Dst: &dst,
++			Proto: &ct.ProtoTuple{
++				Number:  uint8ptr(proto),
++				SrcPort: uint16ptr(srcPort),
++				DstPort: uint16ptr(dstPort),
++			},
++		},
++	}
++
++	// query connection
++	conns, err := nfct.Get(ct.Conntrack, family, match)
 +	if err != nil {
-+		return 0, fmt.Errorf("conntrack lookup: %w", err)
++		log.Printf("Failed to get connection: %v", err)
++		return 0, fmt.Errorf("conntrack query failed: %w", err)
 +	}
-+	if len(msgs) != 1 || len(msgs[0]) < 4 {
-+		return 0, fmt.Errorf("invalid conntrack response")
++
++	// if connection is found, return its mark
++	if len(conns) > 0 && conns[0].Mark != nil {
++		return *conns[0].Mark, nil
 +	}
-+	attrs, err := nl.ParseRouteAttr(msgs[0][4:])
-+	if err != nil {
-+		return 0, err
-+	}
-+	for _, attr := range attrs {
-+		if attr.Attr.Type == nl.CTA_MARK {
-+			if len(attr.Value) != 4 {
-+				return 0, fmt.Errorf("invalid conntrack mark length %d", len(attr.Value))
-+			}
-+			return binary.BigEndian.Uint32(attr.Value), nil
-+		}
-+	}
-+	// Linux may omit CTA_MARK for an existing unmarked flow.
-+	return 0, nil
++
++	// Connection not found in conntrack, this could indicate:
++	// 1. Connection has already been closed
++	// 2. Connection tracking is not working properly
++	// 3. Connection was not tracked for some reason
++	// In strict mode, we must fail to prevent policy bypass
++	log.Printf("Connection not found in conntrack: %s:%d -> %s:%d proto=%d", src, srcPort, dst, dstPort, proto)
++	return 0, fmt.Errorf("connection not found in conntrack table")
 +}
 +
 +// GetConnectionMark returns the mark of a TCP connection.
@@ -394,6 +441,15 @@ index 0000000..53d930f
 +// GetUDPConnectionMark returns the mark of a UDP connection.
 +func (p *Proxy) GetUDPConnectionMark(localAddr, remoteAddr *net.UDPAddr) (uint32, error) {
 +	return p.getConnMark(localAddr.IP, remoteAddr.IP, uint16(localAddr.Port), uint16(remoteAddr.Port), syscall.IPPROTO_UDP)
++}
++
++// Helper functions to create pointers to primitive types
++func uint8ptr(v uint8) *uint8 {
++	return &v
++}
++
++func uint16ptr(v uint16) *uint16 {
++	return &v
 +}
 diff --git a/proxy/conntrack_stub.go b/proxy/conntrack_stub.go
 new file mode 100644
@@ -526,7 +582,7 @@ index a34eaf6..0b86a48 100644
  	// Don't use [time.Since] because it uses [time.Now].
  	dur = p.time.Now().Sub(startTime)
 diff --git a/proxy/proxy.go b/proxy/proxy.go
-index 67b5352..47c3a1d 100644
+index 67b5352..46eff92 100644
 --- a/proxy/proxy.go
 +++ b/proxy/proxy.go
 @@ -18,6 +18,7 @@ import (
@@ -537,7 +593,7 @@ index 67b5352..47c3a1d 100644
  	"github.com/AdguardTeam/dnsproxy/internal/dnsmsg"
  	proxynetutil "github.com/AdguardTeam/dnsproxy/internal/netutil"
  	"github.com/AdguardTeam/dnsproxy/upstream"
-@@ -600,9 +601,62 @@ func (p *Proxy) replyFromUpstream(d *DNSContext) (ok bool, err error) {
+@@ -600,9 +601,58 @@ func (p *Proxy) replyFromUpstream(d *DNSContext) (ok bool, err error) {
  	src := "upstream"
  	wrapped := upstreamsWithStats(upstreams)
  
@@ -549,8 +605,6 @@ index 67b5352..47c3a1d 100644
 +			remoteAddr, _ := tcpConn.RemoteAddr().(*net.TCPAddr)
 +			mark, markErr := p.GetConnectionMark(localAddr, remoteAddr)
 +			if markErr != nil {
-+				d.Res = p.messages.NewMsgSERVFAIL(req)
-+				p.logger.Warn("strict conntrack: blocking upstream query", "err", markErr)
 +				return false, fmt.Errorf(
 +					"strict conntrack mode: failed to get connection mark, blocking upstream query: %w",
 +					markErr,
@@ -576,8 +630,6 @@ index 67b5352..47c3a1d 100644
 +			}
 +			mark, markErr := p.GetUDPConnectionMark(localUDPAddr, remoteUDPAddr)
 +			if markErr != nil {
-+				d.Res = p.messages.NewMsgSERVFAIL(req)
-+				p.logger.Warn("strict conntrack: blocking upstream query", "err", markErr)
 +				return false, fmt.Errorf(
 +					"strict conntrack mode: failed to get UDP connection mark, blocking upstream query: %w",
 +					markErr,
@@ -602,7 +654,7 @@ index 67b5352..47c3a1d 100644
  		u = dns64Ups
  	} else if p.isBogusNXDomain(resp) {
  		p.logger.Debug("response contains bogus-nxdomain ip")
-@@ -620,7 +674,7 @@ func (p *Proxy) replyFromUpstream(d *DNSContext) (ok bool, err error) {
+@@ -620,7 +670,7 @@ func (p *Proxy) replyFromUpstream(d *DNSContext) (ok bool, err error) {
  		upstreams = p.Fallbacks.getUpstreamsForDomain(req.Question[0].Name)
  
  		wrappedFallbacks = upstreamsWithStats(upstreams)
@@ -611,7 +663,7 @@ index 67b5352..47c3a1d 100644
  	}
  
  	if err != nil {
-@@ -634,8 +688,8 @@ func (p *Proxy) replyFromUpstream(d *DNSContext) (ok bool, err error) {
+@@ -634,8 +684,8 @@ func (p *Proxy) replyFromUpstream(d *DNSContext) (ok bool, err error) {
  	unwrapped, stats := collectQueryStats(p.UpstreamMode, u, wrapped, wrappedFallbacks)
  	d.queryStatistics = stats
  
@@ -663,47 +715,295 @@ index 1b406ee..9962593 100644
  func (u *upstreamWithStats) Address() (addr string) {
  	return u.upstream.Address()
 diff --git a/upstream/dnscrypt.go b/upstream/dnscrypt.go
-index 040d277..066afd2 100644
+index 040d277..72776de 100644
 --- a/upstream/dnscrypt.go
 +++ b/upstream/dnscrypt.go
-@@ -3,7 +3,9 @@ package upstream
+@@ -3,23 +3,27 @@ package upstream
  import (
  	"context"
  	"fmt"
-+	"github.com/AdguardTeam/dnsproxy/internal/bootstrap"
++	"io"
  	"log/slog"
 +	"net"
  	"net/url"
++	"os"
  	"sync"
  	"time"
-@@ -55,7 +57,10 @@ func (p *dnsCrypt) Address() string { return p.addr.String() }
+ 
+ 	"github.com/AdguardTeam/dnscrypt"
++	"github.com/AdguardTeam/dnsproxy/internal/bootstrap"
++	"github.com/AdguardTeam/golibs/errors"
++	"github.com/AdguardTeam/golibs/logutil/slogutil"
++	"github.com/ameshkov/dnsstamps"
+ 	"github.com/miekg/dns"
+ )
+ 
+ // dnsCrypt implements the [Upstream] interface for the DNSCrypt protocol.
+ type dnsCrypt struct {
+-	// mu protects client and serverInfo.
++	// mu protects resolverInfo.
+ 	mu *sync.RWMutex
+ 
+-	// client stores the DNSCrypt client properties.
+-	client *dnscrypt.Client
+-
+ 	// resolverInfo stores the DNSCrypt server properties.
+ 	resolverInfo *dnscrypt.ResolverInfo
+ 
+@@ -34,6 +38,10 @@ type dnsCrypt struct {
+ 
+ 	// timeout is the timeout for the DNS requests.
+ 	timeout time.Duration
++
++	// getDialer either returns an initialized dial handler or creates a
++	// new one.
++	getDialer DialerInitializer
+ }
+ 
+ // newDNSCrypt returns a new DNSCrypt Upstream.
+@@ -44,26 +52,43 @@ func newDNSCrypt(addr *url.URL, opts *Options) (u *dnsCrypt) {
+ 		logger:     opts.Logger,
+ 		verifyCert: opts.VerifyDNSCryptCertificate,
+ 		timeout:    opts.Timeout,
++		getDialer:  newDNSCryptDialerInitializer(addr, opts),
+ 	}
+ }
+ 
+ // type check
+ var _ Upstream = (*dnsCrypt)(nil)
++var _ UpstreamWithContext = (*dnsCrypt)(nil)
+ 
+ // Address implements the [Upstream] interface for *dnsCrypt.
+ func (p *dnsCrypt) Address() string { return p.addr.String() }
  
  // Exchange implements the [Upstream] interface for *dnsCrypt.
  func (p *dnsCrypt) Exchange(req *dns.Msg) (resp *dns.Msg, err error) {
 -	ctx := context.Background()
+-	if p.timeout > 0 {
+-		var cancel context.CancelFunc
+-		ctx, cancel = context.WithTimeout(ctx, p.timeout)
+-		defer cancel()
 +	return p.ExchangeContext(context.Background(), req)
 +}
 +
++// ExchangeContext implements [UpstreamWithContext] for *dnsCrypt.
++// It uses ctx both for cancellation/timeouts and to propagate per-request
++// connection mark to the dialing path.
 +func (p *dnsCrypt) ExchangeContext(ctx context.Context, req *dns.Msg) (resp *dns.Msg, err error) {
- 	if p.timeout > 0 {
- 		var cancel context.CancelFunc
- 		ctx, cancel = context.WithTimeout(ctx, p.timeout)
-@@ -111,6 +116,7 @@ func (p *dnsCrypt) exchangeDNSCrypt(ctx context.Context, req *dns.Msg) (resp *dn
++	addr := p.Address()
++	logBegin(p.logger, addr, networkUDP, req)
++	defer func() { logFinish(p.logger, addr, networkUDP, err) }()
++
++	resp, err = p.exchangeDNSCrypt(ctx, req)
++	if errors.Is(err, os.ErrDeadlineExceeded) || errors.Is(err, io.EOF) {
++		// If request times out, it is possible that the server configuration
++		// has been changed. Re-fetch the server certificate info using the
++		// same ctx (and mark) to avoid leaks.
++		if _, rerr := p.resetResolverInfo(ctx); rerr != nil {
++			return nil, rerr
++		}
++
++		return p.exchangeDNSCrypt(ctx, req)
+ 	}
  
- 		tcpClient := dnscrypt.NewClient(&dnscrypt.ClientConfig{
- 			Logger: p.logger,
-+			Dialer: &net.Dialer{ControlContext: bootstrap.ControlWithMark},
- 			Proto:  dnscrypt.ProtoTCP,
- 		})
+-	// Don't wrap the error, because it's informative enough as is.
+-	return p.exchangeDNSCrypt(ctx, req)
++	return resp, err
+ }
  
-@@ -140,6 +146,7 @@ func (p *dnsCrypt) resetClient(
- 	// Use UDP for DNSCrypt upstreams by default.
- 	client = dnscrypt.NewClient(&dnscrypt.ClientConfig{
+ // Close implements the [Upstream] interface for *dnsCrypt.
+@@ -73,34 +98,31 @@ func (p *dnsCrypt) Close() (err error) {
+ 
+ // exchangeDNSCrypt attempts to send the DNS query and returns the response.
+ func (p *dnsCrypt) exchangeDNSCrypt(ctx context.Context, req *dns.Msg) (resp *dns.Msg, err error) {
+-	var client *dnscrypt.Client
+ 	var resolverInfo *dnscrypt.ResolverInfo
+ 	func() {
+ 		p.mu.RLock()
+ 		defer p.mu.RUnlock()
+-
+-		client, resolverInfo = p.client, p.resolverInfo
++		resolverInfo = p.resolverInfo
+ 	}()
+ 
+-	// Check the client and server info are set and the certificate is not
+-	// expired, since any of these cases require a client reset.
+-	//
+-	// TODO(a.garipov): Consider using [time.Time] for [dnscrypt.Cert.NotAfter].
++	// Ensure resolver info is available and not expired.
+ 	switch {
+-	case
+-		client == nil,
+-		resolverInfo == nil,
++	case resolverInfo == nil,
+ 		resolverInfo.ResolverCert.NotAfter < uint32(time.Now().Unix()):
+-		client, resolverInfo, err = p.resetClient(ctx)
++		resolverInfo, err = p.resetResolverInfo(ctx)
+ 		if err != nil {
+-			// Don't wrap the error, because it's informative enough as is.
+ 			return nil, err
+ 		}
+-	default:
+-		// Go on.
+ 	}
+ 
+-	resp, err = client.ExchangeContext(ctx, req, resolverInfo)
++	// Per-request client to carry timeouts; dialing is done via ctx-aware handler.
++	c := dnscrypt.NewClient(&dnscrypt.ClientConfig{Logger: p.logger, Proto: dnscrypt.ProtoUDP})
++
++	resp, err = p.exchangeWithNetwork(ctx, c, resolverInfo, networkUDP, req)
++	if err != nil {
++		return nil, err
++	}
++
+ 	if resp != nil && resp.Truncated {
+ 		q := &req.Question[0]
+ 		p.logger.Debug(
+@@ -109,13 +131,13 @@ func (p *dnsCrypt) exchangeDNSCrypt(ctx context.Context, req *dns.Msg) (resp *dn
+ 			"question", q,
+ 		)
+ 
+-		tcpClient := dnscrypt.NewClient(&dnscrypt.ClientConfig{
+-			Logger: p.logger,
+-			Proto:  dnscrypt.ProtoTCP,
+-		})
+-
+-		resp, err = tcpClient.ExchangeContext(ctx, req, resolverInfo)
++		cTCP := dnscrypt.NewClient(&dnscrypt.ClientConfig{Logger: p.logger, Proto: dnscrypt.ProtoTCP})
++		resp, err = p.exchangeWithNetwork(ctx, cTCP, resolverInfo, networkTCP, req)
++		if err != nil {
++			return nil, err
++		}
+ 	}
++
+ 	if err == nil && resp != nil && resp.Id != req.Id {
+ 		err = dns.ErrId
+ 	}
+@@ -123,41 +145,100 @@ func (p *dnsCrypt) exchangeDNSCrypt(ctx context.Context, req *dns.Msg) (resp *dn
+ 	return resp, err
+ }
+ 
+-// resetClient renews the DNSCrypt client and server properties and also sets
+-// those to nil on fail.
+-func (p *dnsCrypt) resetClient(
++// exchangeWithNetwork dials using the ctx-aware dial handler and performs
++// a single ExchangeConn on the provided client.
++func (p *dnsCrypt) exchangeWithNetwork(
+ 	ctx context.Context,
+-) (client *dnscrypt.Client, ri *dnscrypt.ResolverInfo, err error) {
+-	addr := p.Address()
++	c *dnscrypt.Client,
++	ri *dnscrypt.ResolverInfo,
++	n network,
++	req *dns.Msg,
++) (*dns.Msg, error) {
++	bootstrapDialer, err := p.getDialer()
++	if err != nil {
++		return nil, fmt.Errorf("getting dialer: %w", err)
++	}
++	conn, err := bootstrapDialer(ctx, string(n), ri.ServerAddress)
++	if err != nil {
++		return nil, fmt.Errorf("dialing %s: %w", n, err)
++	}
++	defer func() { _ = conn.Close() }()
+ 
+-	defer func() {
+-		p.mu.Lock()
+-		defer p.mu.Unlock()
++	// v0.0.2 carries exchange deadlines through context instead of Client.Timeout.
++	if p.timeout > 0 {
++		var cancel context.CancelFunc
++		ctx, cancel = context.WithTimeout(ctx, p.timeout)
++		defer cancel()
++	}
+ 
+-		p.client, p.resolverInfo = client, ri
+-	}()
++	return c.ExchangeConnContext(ctx, conn, req, ri)
++}
+ 
+-	// Use UDP for DNSCrypt upstreams by default.
+-	client = dnscrypt.NewClient(&dnscrypt.ClientConfig{
++// resetResolverInfo (re)fetches DNSCrypt certificate info using ctx and stores
++// it for subsequent requests. It strictly uses the ctx-aware dialer to avoid
++// mark leaks.
++func (p *dnsCrypt) resetResolverInfo(ctx context.Context) (ri *dnscrypt.ResolverInfo, err error) {
++	addr := p.Address()
++
++	// Prepare a temporary client that fetches certs using ctx-aware dialing.
++	_, err = p.getDialer()
++	if err != nil {
++		return nil, fmt.Errorf("getting dialer: %w", err)
++	}
++	// ClientConfig now accepts *net.Dialer; apply the same request mark before connect.
++	client := dnscrypt.NewClient(&dnscrypt.ClientConfig{
  		Logger: p.logger,
-+		Dialer: &net.Dialer{ControlContext: bootstrap.ControlWithMark},
  		Proto:  dnscrypt.ProtoUDP,
++		Dialer: &net.Dialer{Timeout: p.timeout, ControlContext: bootstrap.ControlWithMark},
  	})
- 	ri, err = client.DialContext(ctx, addr)
+-	ri, err = client.DialContext(ctx, addr)
+-	if err != nil {
+-		// Trigger client and server info renewal on the next request.
+-		return nil, nil, fmt.Errorf("fetching certificate info from %s: %w", addr, err)
++	certCtx := ctx
++	if p.timeout > 0 {
++		var cancel context.CancelFunc
++		certCtx, cancel = context.WithTimeout(ctx, p.timeout)
++		defer cancel()
+ 	}
+ 
+-	if p.verifyCert == nil {
+-		// Go on.
+-		return client, ri, nil
++	ri, err = client.DialContext(certCtx, addr)
++	if err != nil {
++		return nil, fmt.Errorf("fetching certificate info from %s: %w", addr, err)
++	}
++	if p.verifyCert != nil {
++		if vErr := p.verifyCert(ri.ResolverCert); vErr != nil {
++			return nil, fmt.Errorf("verifying certificate info from %s: %w", addr, vErr)
++		}
+ 	}
+ 
+-	err = p.verifyCert(ri.ResolverCert)
+-	if err != nil {
+-		// Trigger client and server info renewal on the next request.
+-		return nil, nil, fmt.Errorf("verifying certificate info from %s: %w", addr, err)
++	p.mu.Lock()
++	p.resolverInfo = ri
++	p.mu.Unlock()
++
++	return ri, nil
++}
++
++// newDNSCryptDialerInitializer creates a dialer initializer specifically for DNSCrypt
++// that parses the stamp to extract the actual server address.
++func newDNSCryptDialerInitializer(u *url.URL, opts *Options) DialerInitializer {
++	var l *slog.Logger
++	if opts.Logger != nil {
++		l = opts.Logger.With(slogutil.KeyPrefix, "bootstrap")
++	} else {
++		l = slog.Default()
+ 	}
+ 
+-	return client, ri, nil
++	return func() (h bootstrap.DialHandler, err error) {
++		// Parse the DNSCrypt stamp to get the actual server address
++		stamp, parseErr := dnsstamps.NewServerStampFromString(u.String())
++		if parseErr != nil {
++			return nil, fmt.Errorf("parsing dnscrypt stamp: %w", parseErr)
++		}
++
++		// Use the parsed server address for dialing
++		serverAddr := stamp.ServerAddrStr
++		if serverAddr == "" {
++			return nil, fmt.Errorf("empty server address in dnscrypt stamp")
++		}
++
++		// Create a simple dialer for the resolved address
++		return bootstrap.NewDialContext(opts.Timeout, l, serverAddr), nil
++	}
+ }
 diff --git a/upstream/doh.go b/upstream/doh.go
 index ac44e18..9b93a9b 100644
 --- a/upstream/doh.go
