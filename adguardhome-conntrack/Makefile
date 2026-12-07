@@ -7,7 +7,7 @@ include $(TOPDIR)/rules.mk
 
 PKG_NAME:=adguardhome-conntrack
 PKG_VERSION:=0.107.80
-PKG_RELEASE:=2
+PKG_RELEASE:=3
 
 PKG_SOURCE:=$(PKG_NAME)-$(PKG_VERSION).tar.gz
 PKG_SOURCE_URL:=https://codeload.github.com/AdguardTeam/AdGuardHome/tar.gz/v$(PKG_VERSION)?
@@ -100,6 +100,7 @@ define Build/Prepare
 	mkdir -p $(PKG_BUILD_DIR)/gl-deps/dnsproxy
 	$(TAR) -xzf $(DL_DIR)/$(DNSPROXY_SOURCE) -C $(PKG_BUILD_DIR)/gl-deps/dnsproxy --strip-components=1
 	cd $(PKG_BUILD_DIR)/gl-deps/dnsproxy && patch -p1 < $(CURDIR)/patches-dnsproxy/0001-upstream-dns-query-mark-sync-with-downstream-connect.patch
+	cd $(PKG_BUILD_DIR)/gl-deps/dnsproxy && patch -p1 < $(CURDIR)/patches-dnsproxy/0002-fix-conntrack-lookup-for-redirected-dns.patch
 	cd $(PKG_BUILD_DIR)/gl-deps/dnsproxy && \
 		GOPROXY=$(GO_MOD_PROXY) GOSUMDB=$(GO_MOD_SUMDB) $(GO_PKG_BUILD_VARS) $(STAGING_DIR_HOSTPKG)/bin/go get github.com/vishvananda/netlink@v1.3.1 && \
 		GOPROXY=$(GO_MOD_PROXY) GOSUMDB=$(GO_MOD_SUMDB) $(GO_PKG_BUILD_VARS) $(STAGING_DIR_HOSTPKG)/bin/go mod tidy

@@ -1,0 +1,73 @@
+Subject: [PATCH] dnsproxy: fix conntrack lookup for redirected DNS
+
+On an ORIGINAL lookup miss, query the reversed post-NAT REPLY tuple.
+Preserve strict rejection for other lookup errors.
+
+--- a/proxy/conntrack_linux.go
++++ b/proxy/conntrack_linux.go
+@@ -4,6 +4,7 @@
+ 
+ import (
+ 	"encoding/binary"
++	"errors"
+ 	"fmt"
+ 	"net"
+ 	"syscall"
+@@ -12,27 +13,41 @@
+ 	"golang.org/x/sys/unix"
+ )
+ 
+-// getConnMark performs one CT_GET lookup for the inbound DNS flow. The
+-// kernel can send a multipart-flagged flow followed by an ACK without DONE.
++// getConnMark looks up inbound DNS marks, including REDIRECT/DNAT flows.
+ func (p *Proxy) getConnMark(local, remote net.IP, localPort, remotePort uint16, proto uint8) (uint32, error) {
+ 	if !p.EnableConntrack {
+ 		return 0, nil
+ 	}
++	mark, err := lookupConnMark(local, remote, localPort, remotePort, proto, nl.CTA_TUPLE_ORIG)
++	if !errors.Is(err, unix.ENOENT) {
++		return mark, err
++	}
++	// Reverse the post-NAT tuple to match the conntrack REPLY direction.
++	return lookupConnMark(local, remote, localPort, remotePort, proto, nl.CTA_TUPLE_REPLY)
++}
++
++func lookupConnMark(local, remote net.IP, localPort, remotePort uint16, proto uint8, direction int) (uint32, error) {
+ 	family, srcType, dstType := unix.AF_INET6, nl.CTA_IP_V6_SRC, nl.CTA_IP_V6_DST
+ 	if remote.To4() != nil {
+ 		family, srcType, dstType = unix.AF_INET, nl.CTA_IP_V4_SRC, nl.CTA_IP_V4_DST
+ 		local, remote = local.To4(), remote.To4()
+ 	}
++	src, dst := remote, local
++	srcPort, dstPort := remotePort, localPort
++	if direction == nl.CTA_TUPLE_REPLY {
++		src, dst = local, remote
++		srcPort, dstPort = localPort, remotePort
++	}
+ 	req := nl.NewNetlinkRequest(unix.NFNL_SUBSYS_CTNETLINK<<8|nl.IPCTNL_MSG_CT_GET, unix.NLM_F_ACK)
+ 	req.AddData(&nl.Nfgenmsg{NfgenFamily: uint8(family)})
+-	tuple := nl.NewRtAttr(unix.NLA_F_NESTED|nl.CTA_TUPLE_ORIG, nil)
++	tuple := nl.NewRtAttr(unix.NLA_F_NESTED|direction, nil)
+ 	ip := tuple.AddRtAttr(unix.NLA_F_NESTED|nl.CTA_TUPLE_IP, nil)
+-	ip.AddRtAttr(srcType, remote)
+-	ip.AddRtAttr(dstType, local)
++	ip.AddRtAttr(srcType, src)
++	ip.AddRtAttr(dstType, dst)
+ 	transport := tuple.AddRtAttr(unix.NLA_F_NESTED|nl.CTA_TUPLE_PROTO, nil)
+ 	transport.AddRtAttr(nl.CTA_PROTO_NUM, []byte{proto})
+-	transport.AddRtAttr(nl.CTA_PROTO_SRC_PORT, nl.BEUint16Attr(remotePort))
+-	transport.AddRtAttr(nl.CTA_PROTO_DST_PORT, nl.BEUint16Attr(localPort))
++	transport.AddRtAttr(nl.CTA_PROTO_SRC_PORT, nl.BEUint16Attr(srcPort))
++	transport.AddRtAttr(nl.CTA_PROTO_DST_PORT, nl.BEUint16Attr(dstPort))
+ 	req.AddData(tuple)
+ 	msgs, err := req.Execute(unix.NETLINK_NETFILTER, 0)
+ 	if err != nil {
+@@ -53,7 +68,7 @@
+ 			return binary.BigEndian.Uint32(attr.Value), nil
+ 		}
+ 	}
+-	// Linux may omit CTA_MARK for an existing unmarked flow.
++	// An existing unmarked flow may omit CTA_MARK; zero is a valid mark.
+ 	return 0, nil
+ }
+ 
