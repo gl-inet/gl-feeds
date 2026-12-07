@@ -6,7 +6,7 @@ include $(TOPDIR)/rules.mk
 
 PKG_NAME:=dnsproxy
 PKG_VERSION:=0.83.2
-PKG_RELEASE:=1
+PKG_RELEASE:=2
 
 PKG_SOURCE:=$(PKG_NAME)-$(PKG_VERSION).tar.gz
 PKG_SOURCE_URL:=https://codeload.github.com/AdguardTeam/dnsproxy/tar.gz/v$(PKG_VERSION)?
@@ -75,7 +75,7 @@ define Build/Prepare
 	cd $(PKG_BUILD_DIR)/gl-deps/dnscrypt && patch -p1 < $(CURDIR)/patches-dnscrypt/0001-support-setting-upstream-query-mark-for-vpn-policy.patch
 	cd $(PKG_BUILD_DIR) && \
 		$(GO_PKG_BUILD_VARS) $(STAGING_DIR_HOSTPKG)/bin/go mod edit -replace=github.com/AdguardTeam/dnscrypt=./gl-deps/dnscrypt && \
-		GOPROXY=$(GO_MOD_PROXY) GOSUMDB=$(GO_MOD_SUMDB) $(GO_PKG_BUILD_VARS) $(STAGING_DIR_HOSTPKG)/bin/go get github.com/vishvananda/netlink@v1.3.1 && \
+		GOPROXY=$(GO_MOD_PROXY) GOSUMDB=$(GO_MOD_SUMDB) $(GO_PKG_BUILD_VARS) $(STAGING_DIR_HOSTPKG)/bin/go get github.com/florianl/go-conntrack@v0.4.0 && \
 		GOPROXY=$(GO_MOD_PROXY) GOSUMDB=$(GO_MOD_SUMDB) $(GO_PKG_BUILD_VARS) $(STAGING_DIR_HOSTPKG)/bin/go mod tidy
 endef
 

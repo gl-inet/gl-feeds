@@ -7,7 +7,7 @@ include $(TOPDIR)/rules.mk
 
 PKG_NAME:=adguardhome-conntrack
 PKG_VERSION:=0.107.80
-PKG_RELEASE:=2
+PKG_RELEASE:=3
 
 PKG_SOURCE:=$(PKG_NAME)-$(PKG_VERSION).tar.gz
 PKG_SOURCE_URL:=https://codeload.github.com/AdguardTeam/AdGuardHome/tar.gz/v$(PKG_VERSION)?
@@ -28,6 +28,7 @@ FRONTEND_ORIG:=AdGuardHome_frontend.tar.gz
 FRONTEND_URL:=https://github.com/AdguardTeam/AdGuardHome/releases/download/v$(PKG_VERSION)
 FRONTEND_HASH:=f01f3c7713a8190dd0aaaf18c3f9a0e38235c21d696325bfca9dc681e389d894
 
+# Keep the golden conntrack receiver compatible with netlink v1.8.0.
 GO_MOD_PROXY?=https://proxy.golang.org,direct
 GO_MOD_SUMDB?=sum.golang.org
 
@@ -101,7 +102,7 @@ define Build/Prepare
 	$(TAR) -xzf $(DL_DIR)/$(DNSPROXY_SOURCE) -C $(PKG_BUILD_DIR)/gl-deps/dnsproxy --strip-components=1
 	cd $(PKG_BUILD_DIR)/gl-deps/dnsproxy && patch -p1 < $(CURDIR)/patches-dnsproxy/0001-upstream-dns-query-mark-sync-with-downstream-connect.patch
 	cd $(PKG_BUILD_DIR)/gl-deps/dnsproxy && \
-		GOPROXY=$(GO_MOD_PROXY) GOSUMDB=$(GO_MOD_SUMDB) $(GO_PKG_BUILD_VARS) $(STAGING_DIR_HOSTPKG)/bin/go get github.com/vishvananda/netlink@v1.3.1 && \
+		GOPROXY=$(GO_MOD_PROXY) GOSUMDB=$(GO_MOD_SUMDB) $(GO_PKG_BUILD_VARS) $(STAGING_DIR_HOSTPKG)/bin/go get github.com/florianl/go-conntrack@v0.4.0 && \
 		GOPROXY=$(GO_MOD_PROXY) GOSUMDB=$(GO_MOD_SUMDB) $(GO_PKG_BUILD_VARS) $(STAGING_DIR_HOSTPKG)/bin/go mod tidy
 	rm -rf $(PKG_BUILD_DIR)/gl-deps/dnscrypt
 	mkdir -p $(PKG_BUILD_DIR)/gl-deps/dnscrypt
@@ -110,7 +111,7 @@ define Build/Prepare
 	cd $(PKG_BUILD_DIR) && \
 		$(GO_PKG_BUILD_VARS) $(STAGING_DIR_HOSTPKG)/bin/go mod edit -replace=github.com/AdguardTeam/dnsproxy=./gl-deps/dnsproxy && \
 		$(GO_PKG_BUILD_VARS) $(STAGING_DIR_HOSTPKG)/bin/go mod edit -replace=github.com/AdguardTeam/dnscrypt=./gl-deps/dnscrypt && \
-		GOPROXY=$(GO_MOD_PROXY) GOSUMDB=$(GO_MOD_SUMDB) $(GO_PKG_BUILD_VARS) $(STAGING_DIR_HOSTPKG)/bin/go get github.com/vishvananda/netlink@v1.3.1 && \
+		GOPROXY=$(GO_MOD_PROXY) GOSUMDB=$(GO_MOD_SUMDB) $(GO_PKG_BUILD_VARS) $(STAGING_DIR_HOSTPKG)/bin/go get github.com/florianl/go-conntrack@v0.4.0 github.com/mdlayher/netlink@v1.8.0 && \
 		GOPROXY=$(GO_MOD_PROXY) GOSUMDB=$(GO_MOD_SUMDB) $(GO_PKG_BUILD_VARS) $(STAGING_DIR_HOSTPKG)/bin/go mod tidy
 endef
 
