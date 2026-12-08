@@ -940,6 +940,24 @@ dnsmasq_ipset_add() {
 	xappend "--nftset=$domains/$nftsets"
 }
 
+# Load the selected policy generation with the firmware RulePack.
+vpn_app_policy_startup()
+{
+	local runtime_dir="${VPN_APP_RUN_DIR:-/tmp/vpn-app-policy}" generation runtime
+	local rulepack="${VPN_APP_RULEPACK:-/usr/share/vpn-app-rulepack/rulepack-v1.bin}"
+	if [ ! -f "$runtime_dir/dns-startup" ]; then
+		[ ! -f "$runtime_dir/current/policy.txt" ]
+		return $?
+	fi
+	generation=$(cat "$runtime_dir/dns-startup")
+	case "$generation" in ''|0|*[!0-9]*) return 1 ;; esac
+	runtime="$runtime_dir/current"
+	[ -r "$runtime/policy.txt" ] && [ -r "$rulepack" ] || return 1
+	procd_append_param env "SDK23916_POLICY=$runtime/policy.txt" \
+		"SDK23916_RULEPACK=$rulepack" "SDK23916_GENERATION=$generation"
+	procd_add_jail_mount "$runtime" "$rulepack"
+}
+
 dnsmasq_start()
 {
 	local cfg="$1"
@@ -1325,6 +1343,7 @@ dnsmasq_start()
 		[ -n "$instance_netdev" ] && procd_set_param netdev $instance_netdev
 
 	procd_add_jail dnsmasq ubus log
+	vpn_app_policy_startup || return 1
 	procd_add_jail_mount $CONFIGFILE $DHCPBOGUSHOSTNAMEFILE $DHCPSCRIPT $DHCPSCRIPT_DEPENDS
 	procd_add_jail_mount $EXTRA_MOUNT $RFC6761FILE $TRUSTANCHORSFILE
 	procd_add_jail_mount $dnsmasqconffile $dnsmasqconfdir $resolvdir $user_dhcpscript
@@ -1374,6 +1393,12 @@ service_triggers()
 	config_foreach add_interface_trigger relay
 }
 
+restart()
+{
+	stop "$@"
+	start "$@"
+}
+
 boot()
 {
 	BOOT=1
@@ -1421,6 +1446,7 @@ start_service() {
 		dnsmasq_start "$instance"
 	else
 		config_foreach dnsmasq_start dnsmasq
+
 	fi
 }
 

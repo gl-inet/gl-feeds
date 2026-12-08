@@ -1,0 +1,1304 @@
+--- a/src/app-domain-core.c
++++ b/src/app-domain-core.c
+@@ -0,0 +1,198 @@
++/* Pure matcher extracted from the old application patch.
++ * Input is a NUL-terminated domain; views come from the validated loader.
++ * No file access, allocation, routing, policy loading or set writes. */
++#include "app-rulepack-internal.h"
++#ifdef __KERNEL__
++#include <linux/string.h>
++#else
++#include <string.h>
++#endif
++
++void app_bitmap_clear(struct app_bitmap *bitmap)
++{
++  if (bitmap)
++    memset(bitmap, 0, sizeof(*bitmap));
++}
++
++void app_bitmap_or(struct app_bitmap *target, const struct app_bitmap *source)
++{
++  if (target && source)
++    {
++      target->words[0] |= source->words[0];
++      target->words[1] |= source->words[1];
++    }
++}
++
++int app_bitmap_empty(const struct app_bitmap *bitmap)
++{
++  return !bitmap || (bitmap->words[0] == 0 && bitmap->words[1] == 0);
++}
++
++int app_bitmap_test(const struct app_bitmap *bitmap, unsigned int app_id)
++{
++  return bitmap && app_id < APP_RULEPACK_MAX_APPS &&
++         (bitmap->words[app_id / 64] & (((rp_u64)1) << (app_id % 64))) != 0;
++}
++
++static void match_exact(const struct app_rulepack *pack, const rp_u8 *name,
++                        size_t length, struct app_bitmap *result)
++{
++  const struct section_view *view = &pack->sections[SECTION_DOMAIN_HASH];
++  const struct section_view *pool = &pack->sections[SECTION_STRING_POOL];
++  rp_u32 hash = fnv1a32(name, length), position = hash & (view->aux0 - 1);
++  rp_u32 distance;
++
++  for (distance = 0; distance <= view->aux1; distance++)
++    {
++      const rp_u8 *entry = view->data + (size_t)position * 16;
++      rp_u32 stored_hash = read_u32(entry);
++      rp_u16 stored_distance = read_u16(entry + 10);
++      if (!stored_hash || stored_distance < distance)
++        return;
++      if (stored_hash == hash && read_u16(entry + 8) == length &&
++          memcmp(pool->data + read_u32(entry + 4), name, length) == 0)
++        {
++          bitmap_at(pack, read_u32(entry + 12), result);
++          return;
++        }
++      position = (position + 1) & (view->aux0 - 1);
++    }
++}
++
++static int compare_label(const rp_u8 *left, size_t left_length,
++                         const rp_u8 *right, size_t right_length)
++{
++  size_t common = left_length < right_length ? left_length : right_length;
++  int order = memcmp(left, right, common);
++  if (order)
++    return order;
++  return left_length < right_length ? -1 : left_length != right_length;
++}
++
++static rp_u32 suffix_child(const struct app_rulepack *pack, rp_u32 node_index,
++                             const rp_u8 *label, size_t label_length)
++{
++  const struct section_view *view = &pack->sections[SECTION_SUFFIX_TRIE];
++  const struct section_view *pool = &pack->sections[SECTION_STRING_POOL];
++  const rp_u8 *nodes = view->data + read_u32(view->data + 8);
++  const rp_u8 *edges = view->data + read_u32(view->data + 12);
++  const rp_u8 *node = nodes + (size_t)node_index * 12;
++  rp_u32 low = 0, high = read_u16(node + 4), first = read_u32(node);
++
++  while (low < high)
++    {
++      rp_u32 middle = low + (high - low) / 2;
++      const rp_u8 *edge = edges + (size_t)(first + middle) * 12;
++      int order = compare_label(label, label_length,
++                                pool->data + read_u32(edge), read_u16(edge + 4));
++      if (order < 0)
++        high = middle;
++      else if (order > 0)
++        low = middle + 1;
++      else
++        return read_u32(edge + 8);
++    }
++  return RULEPACK_EMPTY_INDEX;
++}
++
++static void match_suffix(const struct app_rulepack *pack, const rp_u8 *name,
++                         size_t length, struct app_bitmap *result)
++{
++  const struct section_view *view = &pack->sections[SECTION_SUFFIX_TRIE];
++  const rp_u8 *nodes = view->data + read_u32(view->data + 8);
++  rp_u32 node = 0;
++  size_t end = length, start;
++
++  while (end)
++    {
++      start = end;
++      while (start && name[start - 1] != '.')
++        start--;
++      node = suffix_child(pack, node, name + start, end - start);
++      if (node == RULEPACK_EMPTY_INDEX)
++        return;
++      bitmap_at(pack, read_u32(nodes + (size_t)node * 12 + 8), result);
++      if (!start)
++        return;
++      end = start - 1;
++    }
++}
++
++static rp_u32 ac_transition(const struct app_rulepack *pack, rp_u32 node_index,
++                              rp_u8 byte)
++{
++  const struct section_view *view = &pack->sections[SECTION_KEYWORD_AC];
++  const rp_u8 *nodes = view->data + read_u32(view->data + 8);
++  const rp_u8 *transitions = view->data + read_u32(view->data + 12);
++  const rp_u8 *node = nodes + (size_t)node_index * 16;
++  rp_u32 low = 0, high = read_u16(node + 8), first = read_u32(node + 4);
++
++  while (low < high)
++    {
++      rp_u32 middle = low + (high - low) / 2;
++      const rp_u8 *transition = transitions + (size_t)(first + middle) * 8;
++      if (byte < transition[0])
++        high = middle;
++      else if (byte > transition[0])
++        low = middle + 1;
++      else
++        return read_u32(transition + 4);
++    }
++  return RULEPACK_EMPTY_INDEX;
++}
++
++static void match_keyword(const struct app_rulepack *pack, const rp_u8 *name,
++                          size_t length, struct app_bitmap *result)
++{
++  const struct section_view *view = &pack->sections[SECTION_KEYWORD_AC];
++  const rp_u8 *nodes = view->data + read_u32(view->data + 8);
++  rp_u32 node = 0, next;
++  size_t i;
++
++  for (i = 0; i < length; i++)
++    {
++      while ((next = ac_transition(pack, node, name[i])) == RULEPACK_EMPTY_INDEX && node)
++        node = read_u32(nodes + (size_t)node * 16);
++      node = next == RULEPACK_EMPTY_INDEX ? 0 : next;
++      bitmap_at(pack, read_u32(nodes + (size_t)node * 16 + 12), result);
++    }
++}
++
++static int normalize_domain(const char *domain, rp_u8 output[256], size_t *length)
++{
++  size_t input_length, i;
++
++  if (!domain || !(input_length = strlen(domain)) || input_length > 255)
++    return 0;
++  while (input_length && domain[input_length - 1] == '.')
++    input_length--;
++  if (!input_length)
++    return 0;
++  for (i = 0; i < input_length; i++)
++    {
++      rp_u8 byte = (rp_u8)domain[i];
++      if (byte >= 'A' && byte <= 'Z')
++        byte = (rp_u8)(byte + ('a' - 'A'));
++      if (byte <= 0x20 || byte >= 0x7f)
++        return 0;
++      output[i] = byte;
++    }
++  *length = input_length;
++  return 1;
++}
++
++int app_rulepack_match_domain(const struct app_rulepack *pack,
++                              const char *domain, struct app_bitmap *result)
++{
++  rp_u8 normalized[256];
++  size_t length;
++
++  if (!pack || !result || !normalize_domain(domain, normalized, &length))
++    return 0;
++  app_bitmap_clear(result);
++  match_exact(pack, normalized, length, result);
++  match_suffix(pack, normalized, length, result);
++  match_keyword(pack, normalized, length, result);
++  return !app_bitmap_empty(result);
++}
++
+--- a/src/app-rulepack-internal.h
++++ b/src/app-rulepack-internal.h
+@@ -0,0 +1,79 @@
++#ifndef APP_RULEPACK_INTERNAL_H
++#define APP_RULEPACK_INTERNAL_H
++#include "app-rulepack.h"
++
++/* Immutable views must be validated and kept alive by the caller.
++ * This extraction is not a kernel loader or a wire-data validator. */
++#define RULEPACK_EMPTY_INDEX 0xffffffffU
++
++enum rulepack_section_type {
++  SECTION_APP_TABLE = 1,
++  SECTION_STRING_POOL,
++  SECTION_DOMAIN_HASH,
++  SECTION_SUFFIX_TRIE,
++  SECTION_KEYWORD_AC,
++  SECTION_CIDR4_TRIE,
++  SECTION_CIDR6_TRIE,
++  SECTION_APP_BITMAPS,
++  SECTION_COUNT
++};
++
++struct section_view {
++  const rp_u8 *data;
++  rp_u32 size;
++  rp_u32 count;
++  rp_u16 elem_size;
++  rp_u16 alignment;
++  rp_u32 aux0;
++  rp_u32 aux1;
++};
++
++struct app_rulepack {
++  const rp_u8 *mapping;
++  size_t mapping_size;
++  rp_u64 revision;
++  rp_u16 app_count;
++  struct section_view sections[SECTION_COUNT];
++};
++
++static inline rp_u16 read_u16(const void *data)
++{
++  const rp_u8 *p = data;
++  return (rp_u16)p[0] | (rp_u16)p[1] << 8;
++}
++
++static inline rp_u32 read_u32(const void *data)
++{
++  const rp_u8 *p = data;
++  return (rp_u32)p[0] | (rp_u32)p[1] << 8 |
++         (rp_u32)p[2] << 16 | (rp_u32)p[3] << 24;
++}
++
++static inline rp_u64 read_u64(const void *data)
++{
++  return (rp_u64)read_u32(data) | (rp_u64)read_u32((const rp_u8 *)data + 4) << 32;
++}
++
++static inline rp_u32 fnv1a32(const rp_u8 *data, size_t length)
++{
++  rp_u32 value = 0x811c9dc5U;
++  size_t i;
++
++  for (i = 0; i < length; i++)
++    value = (value ^ data[i]) * 0x01000193U;
++  return value ? value : 1;
++}
++
++static inline void bitmap_at(const struct app_rulepack *pack, rp_u32 index,
++                      struct app_bitmap *bitmap)
++{
++  const rp_u8 *entry;
++
++  if (index == RULEPACK_EMPTY_INDEX)
++    return;
++  entry = pack->sections[SECTION_APP_BITMAPS].data + (size_t)index * 16;
++  bitmap->words[0] |= read_u64(entry);
++  bitmap->words[1] |= read_u64(entry + 8);
++}
++
++#endif
+--- a/src/app-rulepack.c
++++ b/src/app-rulepack.c
+@@ -0,0 +1,400 @@
++#include "app-rulepack-internal.h"
++
++#include <errno.h>
++#include <fcntl.h>
++#include <stdarg.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#include <sys/mman.h>
++#include <sys/stat.h>
++#include <unistd.h>
++
++#define RULEPACK_HEADER_SIZE 128U
++#define RULEPACK_DIRENT_SIZE 32U
++#define RULEPACK_ENDIAN_TAG UINT16_C(0x4c45)
++#define RULEPACK_HASH_SHA256 1U
++#define RULEPACK_SIG_NONE 0U
++#define RULEPACK_KEY_NONE UINT16_C(0xffff)
++
++static int checked_span(size_t offset, size_t count, size_t element,
++                        size_t limit, size_t *end)
++{
++  size_t bytes;
++
++  if (count && element > SIZE_MAX / count)
++    return 0;
++  bytes = count * element;
++  if (offset > limit || bytes > limit - offset)
++    return 0;
++  if (end)
++    *end = offset + bytes;
++  return 1;
++}
++
++static int set_error(char *error, size_t error_size, const char *format, ...)
++{
++  va_list arguments;
++
++  if (error && error_size)
++    {
++      va_start(arguments, format);
++      vsnprintf(error, error_size, format, arguments);
++      va_end(arguments);
++    }
++  return 0;
++}
++
++static int bitmap_index_valid(const struct app_rulepack *pack, uint32_t index)
++{
++  return index == RULEPACK_EMPTY_INDEX ||
++         index < pack->sections[SECTION_APP_BITMAPS].count;
++}
++
++static int string_valid(const struct app_rulepack *pack, uint32_t offset,
++                        uint16_t length)
++{
++  const struct section_view *pool = &pack->sections[SECTION_STRING_POOL];
++  size_t i;
++
++  if (!length || !checked_span(offset, length, 1, pool->size, NULL))
++    return 0;
++  for (i = 0; i < length; i++)
++    if (pool->data[offset + i] < 0x21 || pool->data[offset + i] > 0x7e ||
++        (pool->data[offset + i] >= 'A' && pool->data[offset + i] <= 'Z'))
++      return 0;
++  return 1;
++}
++
++static int bitmap_table_valid(const struct app_rulepack *pack)
++{
++  const struct section_view *view = &pack->sections[SECTION_APP_BITMAPS];
++  uint64_t last_mask;
++  uint32_t i;
++
++  if (!view->count)
++    return 0;
++  if (pack->app_count == 128)
++    last_mask = UINT64_MAX;
++  else if (pack->app_count > 64)
++    last_mask = (UINT64_C(1) << (pack->app_count - 64)) - 1;
++  else
++    last_mask = 0;
++  for (i = 0; i < view->count; i++)
++    {
++      const uint8_t *entry = view->data + (size_t)i * 16;
++      if ((pack->app_count < 64 && read_u64(entry) >> pack->app_count) ||
++          (read_u64(entry + 8) & ~last_mask))
++        return 0;
++    }
++  return 1;
++}
++
++static int domain_hash_valid(const struct app_rulepack *pack)
++{
++  const struct section_view *view = &pack->sections[SECTION_DOMAIN_HASH];
++  const struct section_view *pool = &pack->sections[SECTION_STRING_POOL];
++  uint32_t i, occupied = 0, maximum_distance = 0;
++
++  if (!view->aux0 || (view->aux0 & (view->aux0 - 1)) ||
++      view->size != (uint64_t)view->aux0 * 16U || view->aux1 >= view->aux0)
++    return 0;
++  for (i = 0; i < view->aux0; i++)
++    {
++      const uint8_t *entry = view->data + (size_t)i * 16;
++      uint32_t hash = read_u32(entry);
++      uint32_t bitmap = read_u32(entry + 12);
++      uint32_t distance = read_u16(entry + 10);
++      if (!hash)
++        {
++          if (read_u32(entry + 4) || read_u16(entry + 8) ||
++              read_u16(entry + 10) || bitmap != RULEPACK_EMPTY_INDEX)
++            return 0;
++          continue;
++        }
++      occupied++;
++      if (distance > view->aux1 ||
++          distance != ((i - (hash & (view->aux0 - 1))) & (view->aux0 - 1)) ||
++          !string_valid(pack, read_u32(entry + 4), read_u16(entry + 8)) ||
++          fnv1a32(pool->data + read_u32(entry + 4), read_u16(entry + 8)) != hash ||
++          !bitmap_index_valid(pack, bitmap) || bitmap == RULEPACK_EMPTY_INDEX)
++        return 0;
++      if (distance > maximum_distance)
++        maximum_distance = distance;
++    }
++  return occupied == view->count && maximum_distance == view->aux1;
++}
++
++static int suffix_trie_valid(const struct app_rulepack *pack)
++{
++  const struct section_view *view = &pack->sections[SECTION_SUFFIX_TRIE];
++  const uint8_t *nodes, *edges;
++  uint32_t node_count, edge_count, nodes_offset, edges_offset, i, j;
++
++  if (view->size < 16)
++    return 0;
++  node_count = read_u32(view->data);
++  edge_count = read_u32(view->data + 4);
++  nodes_offset = read_u32(view->data + 8);
++  edges_offset = read_u32(view->data + 12);
++  if (!node_count || node_count != view->count || edge_count != view->aux0 ||
++      nodes_offset != 16 ||
++      !checked_span(nodes_offset, node_count, 12, view->size, NULL) ||
++      !checked_span(edges_offset, edge_count, 12, view->size, NULL) ||
++      edges_offset < nodes_offset + node_count * 12U)
++    return 0;
++  nodes = view->data + nodes_offset;
++  edges = view->data + edges_offset;
++  for (i = 0; i < node_count; i++)
++    {
++      const uint8_t *node = nodes + (size_t)i * 12;
++      uint32_t first = read_u32(node);
++      uint16_t count = read_u16(node + 4);
++      if (read_u16(node + 6) || !bitmap_index_valid(pack, read_u32(node + 8)) ||
++          !checked_span(first, count, 1, edge_count, NULL))
++        return 0;
++      for (j = 0; j < count; j++)
++        {
++          const uint8_t *edge = edges + (size_t)(first + j) * 12;
++          uint32_t child = read_u32(edge + 8);
++          if (read_u16(edge + 6) || child >= node_count || child == 0 ||
++              !string_valid(pack, read_u32(edge), read_u16(edge + 4)))
++            return 0;
++          if (j)
++            {
++              const uint8_t *previous = edge - 12;
++              uint16_t previous_len = read_u16(previous + 4);
++              uint16_t current_len = read_u16(edge + 4);
++              size_t common = previous_len < current_len ? previous_len : current_len;
++              int order = memcmp(
++                pack->sections[SECTION_STRING_POOL].data + read_u32(previous),
++                pack->sections[SECTION_STRING_POOL].data + read_u32(edge), common);
++              if (order > 0 || (order == 0 && previous_len >= current_len))
++                return 0;
++            }
++        }
++    }
++  return 1;
++}
++
++static int keyword_ac_valid(const struct app_rulepack *pack)
++{
++  const struct section_view *view = &pack->sections[SECTION_KEYWORD_AC];
++  const uint8_t *nodes, *transitions;
++  uint32_t node_count, transition_count, nodes_offset, transitions_offset, i, j;
++
++  if (view->size < 16)
++    return 0;
++  node_count = read_u32(view->data);
++  transition_count = read_u32(view->data + 4);
++  nodes_offset = read_u32(view->data + 8);
++  transitions_offset = read_u32(view->data + 12);
++  if (!node_count || node_count != view->count || transition_count != view->aux0 ||
++      nodes_offset != 16 ||
++      !checked_span(nodes_offset, node_count, 16, view->size, NULL) ||
++      !checked_span(transitions_offset, transition_count, 8, view->size, NULL) ||
++      transitions_offset < nodes_offset + node_count * 16U)
++    return 0;
++  nodes = view->data + nodes_offset;
++  transitions = view->data + transitions_offset;
++  for (i = 0; i < node_count; i++)
++    {
++      const uint8_t *node = nodes + (size_t)i * 16;
++      uint32_t failure = read_u32(node);
++      uint32_t first = read_u32(node + 4);
++      uint16_t count = read_u16(node + 8);
++      uint32_t walk = failure, hops = 0;
++      if (read_u16(node + 10) || failure >= node_count ||
++          !bitmap_index_valid(pack, read_u32(node + 12)) ||
++          !checked_span(first, count, 1, transition_count, NULL))
++        return 0;
++      while (walk)
++        {
++          if (walk >= node_count || ++hops >= node_count)
++            return 0;
++          walk = read_u32(nodes + (size_t)walk * 16);
++        }
++      for (j = 0; j < count; j++)
++        {
++          const uint8_t *transition = transitions + (size_t)(first + j) * 8;
++          uint32_t child = read_u32(transition + 4);
++          if (transition[1] || transition[2] || transition[3] ||
++              child >= node_count || child == 0 ||
++              (j && transition[-8] >= transition[0]))
++            return 0;
++        }
++    }
++  return 1;
++}
++
++static int validate_views(struct app_rulepack *pack, char *error, size_t error_size)
++{
++  const struct section_view *app = &pack->sections[SECTION_APP_TABLE];
++  const struct section_view *bitmap = &pack->sections[SECTION_APP_BITMAPS];
++
++  if (app->count != pack->app_count || app->elem_size != 8 ||
++      app->size != app->count * 8U || bitmap->elem_size != 16 ||
++      bitmap->size != (uint64_t)bitmap->count * 16U)
++    return set_error(error, error_size, "invalid fixed section dimensions");
++  if (!bitmap_table_valid(pack))
++    return set_error(error, error_size, "invalid app bitmap");
++  if (!domain_hash_valid(pack))
++    return set_error(error, error_size, "invalid domain hash");
++  if (!suffix_trie_valid(pack))
++    return set_error(error, error_size, "invalid suffix trie");
++  if (!keyword_ac_valid(pack))
++    return set_error(error, error_size, "invalid keyword automaton");
++  return 1;
++}
++
++static int parse_directory(struct app_rulepack *pack, char *error, size_t error_size)
++{
++  const uint8_t *header = pack->mapping;
++  uint32_t count = read_u32(header + 44), offset = read_u32(header + 48), i, j;
++  size_t directory_end;
++
++  if (count != SECTION_COUNT - 1 || offset != RULEPACK_HEADER_SIZE ||
++      !checked_span(offset, count, RULEPACK_DIRENT_SIZE, pack->mapping_size,
++                    &directory_end))
++    return set_error(error, error_size, "invalid section directory");
++  for (i = 0; i < count; i++)
++    {
++      const uint8_t *entry = header + offset + (size_t)i * RULEPACK_DIRENT_SIZE;
++      uint16_t type = read_u16(entry), flags = read_u16(entry + 2);
++      uint32_t section_offset = read_u32(entry + 4);
++      uint32_t section_size = read_u32(entry + 8);
++      uint16_t alignment = read_u16(entry + 18);
++      size_t section_end;
++      struct section_view *view;
++
++      if (!type || type >= SECTION_COUNT || flags || pack->sections[type].data ||
++          (alignment != 1 && alignment != 8) || section_offset % 8 ||
++          section_offset < directory_end ||
++          !checked_span(section_offset, section_size, 1, pack->mapping_size,
++                        &section_end))
++        return set_error(error, error_size, "invalid section %u", type);
++      for (j = 1; j < SECTION_COUNT; j++)
++        if (pack->sections[j].data)
++          {
++            size_t other_start = pack->sections[j].data - pack->mapping;
++            size_t other_end = other_start + pack->sections[j].size;
++            if (section_offset < other_end && other_start < section_end)
++              return set_error(error, error_size, "overlapping sections");
++          }
++      view = &pack->sections[type];
++      view->data = header + section_offset;
++      view->size = section_size;
++      view->count = read_u32(entry + 12);
++      view->elem_size = read_u16(entry + 16);
++      view->alignment = alignment;
++      view->aux0 = read_u32(entry + 24);
++      view->aux1 = read_u32(entry + 28);
++    }
++  for (i = 1; i < SECTION_COUNT; i++)
++    if (!pack->sections[i].data)
++      return set_error(error, error_size, "missing required section");
++  return validate_views(pack, error, error_size);
++}
++
++struct app_rulepack *app_rulepack_open(const char *path, char *error,
++                                       size_t error_size)
++{
++  static const uint8_t magic[8] = { 'G', 'L', 'R', 'P', 'K', 'V', '1', 0 };
++  struct app_rulepack *pack = NULL;
++  struct stat status;
++  const uint8_t *header;
++  int descriptor = -1;
++
++  if (!path || (descriptor = open(path, O_RDONLY)) < 0)
++    {
++      set_error(error, error_size, "cannot open RulePack: %s", strerror(errno));
++      return NULL;
++    }
++  if (fcntl(descriptor, F_SETFD, FD_CLOEXEC) == -1)
++    {
++      set_error(error, error_size, "cannot protect RulePack fd: %s", strerror(errno));
++      close(descriptor);
++      return NULL;
++    }
++  if (fstat(descriptor, &status) < 0 || !S_ISREG(status.st_mode) ||
++      status.st_size < (off_t)RULEPACK_HEADER_SIZE ||
++      status.st_size > (off_t)APP_RULEPACK_MAX_FILE_SIZE ||
++      (status.st_mode & (S_IWGRP | S_IWOTH)))
++    {
++      set_error(error, error_size, "unsafe RulePack file or size");
++      close(descriptor);
++      return NULL;
++    }
++  pack = calloc(1, sizeof(*pack));
++  if (!pack)
++    {
++      set_error(error, error_size, "out of memory");
++      close(descriptor);
++      return NULL;
++    }
++  pack->mapping_size = (size_t)status.st_size;
++  pack->mapping = mmap(NULL, pack->mapping_size, PROT_READ, MAP_PRIVATE,
++                       descriptor, 0);
++  close(descriptor);
++  if (pack->mapping == MAP_FAILED)
++    {
++      set_error(error, error_size, "cannot mmap RulePack: %s", strerror(errno));
++      free(pack);
++      return NULL;
++    }
++
++  header = pack->mapping;
++  if (memcmp(header, magic, sizeof(magic)) != 0 || read_u16(header + 8) != 1 ||
++      read_u16(header + 10) != 0 || read_u16(header + 12) != RULEPACK_HEADER_SIZE ||
++      read_u16(header + 14) != RULEPACK_ENDIAN_TAG || read_u32(header + 16) ||
++      read_u32(header + 20) != pack->mapping_size ||
++      read_u32(header + 24) != pack->mapping_size ||
++      read_u16(header + 52) != RULEPACK_DIRENT_SIZE ||
++      !(pack->app_count = read_u16(header + 54)) ||
++      pack->app_count > APP_RULEPACK_MAX_APPS || read_u16(header + 56) != 2 ||
++      read_u16(header + 58) != RULEPACK_HASH_SHA256 ||
++      read_u16(header + 60) != RULEPACK_SIG_NONE ||
++      read_u16(header + 62) != RULEPACK_KEY_NONE ||
++      read_u32(header + 64) != pack->mapping_size || read_u16(header + 68) ||
++      read_u16(header + 70))
++    {
++      set_error(error, error_size, "invalid RulePack header");
++      goto fail;
++    }
++  {
++    size_t i;
++    for (i = 104; i < RULEPACK_HEADER_SIZE; i++)
++      if (header[i])
++        {
++          set_error(error, error_size, "non-zero reserved header bytes");
++          goto fail;
++        }
++  }
++  pack->revision = read_u64(header + 28);
++  if (!parse_directory(pack, error, error_size))
++    goto fail;
++  return pack;
++
++ fail:
++  app_rulepack_close(pack);
++  return NULL;
++}
++
++void app_rulepack_close(struct app_rulepack *pack)
++{
++  if (!pack)
++    return;
++  if (pack->mapping && pack->mapping != MAP_FAILED)
++    munmap((void *)pack->mapping, pack->mapping_size);
++  free(pack);
++}
++
++uint64_t app_rulepack_revision(const struct app_rulepack *pack)
++{
++  return pack ? pack->revision : 0;
++}
++
++uint16_t app_rulepack_app_count(const struct app_rulepack *pack)
++{
++  return pack ? pack->app_count : 0;
++}
+--- a/src/app-rulepack.h
++++ b/src/app-rulepack.h
+@@ -0,0 +1,43 @@
++#ifndef APP_RULEPACK_H
++#define APP_RULEPACK_H
++
++#ifdef __KERNEL__
++#include <linux/types.h>
++typedef u8 rp_u8;
++typedef u16 rp_u16;
++typedef u32 rp_u32;
++typedef u64 rp_u64;
++#else
++#include <stddef.h>
++#include <stdint.h>
++typedef uint8_t rp_u8;
++typedef uint16_t rp_u16;
++typedef uint32_t rp_u32;
++typedef uint64_t rp_u64;
++#endif
++
++#define APP_RULEPACK_BITMAP_WORDS 2
++#define APP_RULEPACK_MAX_APPS 128
++#define APP_RULEPACK_MAX_FILE_SIZE (8U * 1024U * 1024U)
++#define APP_RULEPACK_DEFAULT_PATH "/usr/share/vpn-app-rulepack/rulepack-v1.bin"
++
++struct app_bitmap {
++  rp_u64 words[APP_RULEPACK_BITMAP_WORDS];
++};
++
++struct app_rulepack;
++
++void app_bitmap_clear(struct app_bitmap *bitmap);
++void app_bitmap_or(struct app_bitmap *target, const struct app_bitmap *source);
++int app_bitmap_empty(const struct app_bitmap *bitmap);
++int app_bitmap_test(const struct app_bitmap *bitmap, unsigned int app_id);
++
++struct app_rulepack *app_rulepack_open(const char *path, char *error,
++                                       size_t error_size);
++void app_rulepack_close(struct app_rulepack *pack);
++rp_u64 app_rulepack_revision(const struct app_rulepack *pack);
++rp_u16 app_rulepack_app_count(const struct app_rulepack *pack);
++int app_rulepack_match_domain(const struct app_rulepack *pack,
++                              const char *domain, struct app_bitmap *result);
++
++#endif
+--- a/src/dns-native-policy.c
++++ b/src/dns-native-policy.c
+@@ -0,0 +1,128 @@
++#include "dnsmasq.h"
++
++static struct ordered_policy *native_policy;
++
++static uint32_t native_generation;
++
++void dns_policy_init(void)
++{
++  const char *path = getenv("SDK23916_POLICY");
++  const char *pack = getenv("SDK23916_RULEPACK");
++  const char *generation = getenv("SDK23916_GENERATION");
++  char *end;
++  unsigned long value;
++  if (!path) return;
++#if !defined(HAVE_CONNTRACK) || !defined(HAVE_LINUX_IPSET)
++  die("application policy requires conntrack and Linux ipset support", NULL, EC_BADCONF);
++#endif
++  if (!generation || !*generation || strspn(generation, "0123456789") != strlen(generation))
++    die("invalid application policy generation", NULL, EC_BADCONF);
++  errno = 0; value = strtoul(generation, &end, 10);
++  if (errno || *end || !value || value > UINT32_MAX)
++    die("invalid application policy generation", NULL, EC_BADCONF);
++  native_policy = ordered_policy_open(path, pack ? pack : "");
++  if (!native_policy) die("invalid application policy", NULL, EC_BADCONF);
++  native_generation = value;
++}
++
++int dns_policy_has_app(uint32_t id) { return ordered_policy_has_app(native_policy, id); }
++
++uint32_t dns_policy_generation(void) { return native_generation; }
++
++int dns_policy_enabled(void)
++{
++  return native_policy != NULL;
++}
++
++int dns_policy_prepare(union mysockaddr *address, union all_addr *local,
++                       unsigned char protocol, const char *qname,
++                       struct dns_policy_context *context)
++{
++  unsigned int mark=0;
++  int managed;
++  memset(context,0,sizeof(*context));
++  context->selected.mark=daemon->outgoing_mark;
++  if (!native_policy || !qname || !address) return 1;
++  if ((address->sa.sa_family==AF_INET && (ntohl(address->in.sin_addr.s_addr)>>24)==127) ||
++      (address->sa.sa_family==AF_INET6 && IN6_IS_ADDR_LOOPBACK(&address->in6.sin6_addr))) return 1;
++  /* OUTPUT REDIRECT reaches the instance over loopback with a non-loopback peer.
++     The original client process retains policy selection and answer learning. */
++  if (protocol == IPPROTO_TCP &&
++      ((address->sa.sa_family == AF_INET && (ntohl(local->addr4.s_addr) >> 24) == 127) ||
++       (address->sa.sa_family == AF_INET6 && IN6_IS_ADDR_LOOPBACK(&local->addr6)))) return 1;
++#ifdef HAVE_CONNTRACK
++  if (!get_policy_mark(address,local,protocol==IPPROTO_TCP,&mark)) return 0;
++#else
++  return 0;
++#endif
++  /* Conntrack high byte is the source scope; skb DNS routing flags are separate. */
++  context->scope=mark>>24;
++  managed=ordered_policy_managed(native_policy,context->scope);
++  if (managed<0) return 0;
++  if (!managed) return 1;
++  context->managed=1;
++  if (!ordered_policy_select(native_policy,context->scope,&qname,1,&context->selected)) return 0;
++  if (!context->selected.matched) context->selected.mark=daemon->outgoing_mark;
++  return 1;
++}
++
++/* Only related answer-section CNAMEs contribute app matches. Rule priority is
++   evaluated after collecting the chain, not once per alias in traversal order. */
++int dns_policy_answer(struct dns_header *header, size_t size,
++                      const struct dns_policy_context *context,
++                      struct policy_result *selected)
++{
++  char names[9][MAXDNAME], owner[MAXDNAME], target[MAXDNAME];
++  const char *views[9];
++  unsigned char *answers, *cursor, *end = (unsigned char *)header + size;
++  unsigned int depth, index, count = 1;
++  if (!context->managed || size < sizeof(*header) || !(header->hb3 & HB3_QR) ||
++      (header->hb3 & HB3_TC) || RCODE(header) != NOERROR) return 0;
++  if (ntohs(header->qdcount) != 1) return -1;
++  cursor = (unsigned char *)(header + 1);
++  if (!extract_name(header,size,&cursor,names[0],EXTR_NAME_EXTRACT,4)) return -1;
++  answers = cursor + 4;
++  for (depth = 0; depth <= 8; depth++) {
++    int followed = 0;
++    cursor = answers;
++    for (index = 0; index < ntohs(header->ancount); index++) {
++      unsigned int type, class, length, i;
++      unsigned char *data, *next;
++      if (!extract_name(header,size,&cursor,owner,EXTR_NAME_EXTRACT,10)) return -1;
++      GETSHORT(type,cursor); GETSHORT(class,cursor); cursor += 4; GETSHORT(length,cursor);
++      if ((size_t)(end-cursor) < length) return -1;
++      data = cursor; next = cursor + length;
++      if (type == T_CNAME && class == C_IN && hostname_isequal(owner,names[count-1])) {
++        if (!extract_name(header,size,&data,target,EXTR_NAME_EXTRACT,0) || data != next || count == 9) return -1;
++        for (i = 0; i < count; i++) if (hostname_isequal(target,names[i])) return -1;
++        strcpy(names[count++],target); followed = 1; break;
++      }
++      cursor = next;
++    }
++    if (!followed) break;
++  }
++  if (count == 1) return 0;
++  for (index = 0; index < count; index++) views[index] = names[index];
++  if (!ordered_policy_select(native_policy,context->scope,views,count,selected)) return -1;
++  if (!selected->matched) selected->mark = daemon->outgoing_mark;
++  return 1;
++}
++
++size_t dns_policy_failure(struct dns_header *header, size_t size)
++{
++  unsigned char *end = skip_questions(header,size);
++  if (!end) return 0;
++  header->hb3 |= HB3_QR;
++  header->hb4 &= ~HB4_AD;
++  SET_RCODE(header,SERVFAIL);
++  header->ancount = header->nscount = header->arcount = 0;
++  return end - (unsigned char *)header;
++}
++
++
++uint64_t dns_policy_milliseconds(void)
++{
++  struct timespec t;
++  if (clock_gettime(CLOCK_MONOTONIC, &t) != 0) return 0;
++  return (uint64_t)t.tv_sec * 1000 + t.tv_nsec / 1000000;
++}
+--- a/src/dns-native-policy.h
++++ b/src/dns-native-policy.h
+@@ -0,0 +1,34 @@
++#ifndef DNS_NATIVE_POLICY_H
++#define DNS_NATIVE_POLICY_H
++#include "ordered-policy.h"
++struct dns_policy_context {
++  int managed;
++  uint32_t scope;
++  struct policy_result selected;
++};
++void dns_policy_init(void);
++int dns_policy_enabled(void);
++int dns_policy_has_app(uint32_t);
++uint32_t dns_policy_generation(void);
++int get_policy_mark(union mysockaddr *, union all_addr *, int, unsigned int *);
++int dns_policy_prepare(union mysockaddr *, union all_addr *, unsigned char,
++                       const char *, struct dns_policy_context *);
++int dns_policy_answer(struct dns_header *, size_t, const struct dns_policy_context *,
++                      struct policy_result *);
++size_t dns_policy_failure(struct dns_header *, size_t);
++uint64_t dns_policy_milliseconds(void);
++struct dns_policy_ip {
++  uint32_t tunnel_id;
++  uint8_t family;
++  uint8_t address[16];
++};
++struct dns_policy_batch {
++  const struct policy_result *selected;
++  struct dns_policy_ip *items;
++  size_t count;
++};
++int dns_policy_collect(struct dns_policy_batch *, const union all_addr *, int);
++int dns_policy_commit(struct dns_policy_batch *);
++int dns_policy_sets_receive(int);
++
++#endif
+--- a/src/dns-policy-sets.c
++++ b/src/dns-policy-sets.c
+@@ -0,0 +1,91 @@
++/* Dynamic answers use permanent kernel entries, as ordinary domain routing.
++   VPN clears changed selections; the parent confirms all UDP/TCP writes. */
++#include "dnsmasq.h"
++
++#ifdef HAVE_LINUX_IPSET
++static int set_name(char name[32], uint32_t id, int family)
++{
++  const char *prefix = getenv("SDK23916_IPSET_PREFIX");
++  int n = snprintf(name, 32, "%s%u%s", prefix ? prefix : "dst_net", id, family == 6 ? "_6" : "");
++  return n > 0 && n < 32;
++}
++
++#endif
++
++static int write_address(const struct dns_policy_ip *key, uint64_t deadline)
++{
++#ifdef HAVE_LINUX_IPSET
++  char name[32];
++  union all_addr address;
++  if (!set_name(name, key->tunnel_id, key->family)) return 0;
++  memset(&address, 0, sizeof(address));
++  memcpy(&address, key->address, key->family == 4 ? 4 : 16);
++  return add_to_ipset_confirmed(name, &address, key->family == 4 ? F_IPV4 : F_IPV6, deadline) == 0;
++#else
++  (void)key; (void)deadline;
++  return 0;
++#endif
++}
++
++int dns_policy_collect(struct dns_policy_batch *batch, const union all_addr *address,
++                       int flags)
++{
++  struct dns_policy_ip item, *next;
++  size_t i;
++  memset(&item, 0, sizeof(item));
++  item.tunnel_id = batch->selected->rule_id;
++  item.family = flags & F_IPV6 ? 6 : 4;
++  memcpy(item.address, address, item.family == 4 ? 4 : 16);
++  for (i = 0; i < batch->count; i++)
++    if (!memcmp(&batch->items[i], &item, sizeof(item))) return 1;
++  if (batch->count >= 4096 || !(next = realloc(batch->items, (batch->count + 1) * sizeof(item)))) return 0;
++  batch->items = next; batch->items[batch->count++] = item;
++  return 1;
++}
++
++/* Partial learning is retained, but only all confirmed writes permit a
++   successful DNS reply. Reject stale TCP batches before touching any set. */
++static int apply_requests(struct dns_policy_ip *items, size_t count, uint64_t submitted)
++{
++  uint64_t milliseconds = dns_policy_milliseconds(), deadline = milliseconds + 100;
++  size_t i;
++  if (submitted > milliseconds || milliseconds - submitted >= 800) return 0;
++  for (i = 0; i < count; i++)
++    if (!dns_policy_has_app(items[i].tunnel_id) ||
++        (items[i].family != 4 && items[i].family != 6)) return 0;
++  for (i = 0; i < count; i++)
++    if (!write_address(&items[i], deadline)) return 0;
++  return 1;
++}
++
++int dns_policy_commit(struct dns_policy_batch *batch)
++{
++  uint32_t count = batch->count;
++  uint64_t submitted = dns_policy_milliseconds();
++  unsigned char op = 239, status;
++  struct pollfd p = { daemon->pipe_to_parent, POLLIN, 0 };
++  if (!count) return 1;
++  if (daemon->pipe_to_parent == -1) return apply_requests(batch->items, count, submitted);
++  if (!read_write(p.fd, &op, 1, RW_WRITE) ||
++      !read_write(p.fd, (unsigned char *)&count, sizeof(count), RW_WRITE) ||
++      !read_write(p.fd, (unsigned char *)&submitted, sizeof(submitted), RW_WRITE) ||
++      !read_write(p.fd, (unsigned char *)batch->items, count * sizeof(*batch->items), RW_WRITE)) return 0;
++  if (poll(&p, 1, 1000) != 1 || !(p.revents & POLLIN)) { shutdown(p.fd, SHUT_RDWR); return 0; }
++  return read_write(p.fd, &status, 1, RW_READ) && status == 1;
++}
++
++int dns_policy_sets_receive(int fd)
++{
++  uint32_t count;
++  uint64_t submitted;
++  struct dns_policy_ip *items;
++  unsigned char status;
++  if (!read_write(fd, (unsigned char *)&count, sizeof(count), RW_READ) || !count || count > 4096 ||
++      !read_write(fd, (unsigned char *)&submitted, sizeof(submitted), RW_READ) ||
++      !(items = malloc(count * sizeof(*items)))) return 0;
++  if (!read_write(fd, (unsigned char *)items, count * sizeof(*items), RW_READ)) { free(items); return 0; }
++  status = apply_requests(items, count, submitted);
++  free(items);
++  return read_write(fd, &status, 1, RW_WRITE);
++}
++
+--- a/src/domain_index.h
++++ b/src/domain_index.h
+@@ -0,0 +1,72 @@
++#ifndef DNS_MARK_DOMAIN_INDEX_H
++#define DNS_MARK_DOMAIN_INDEX_H
++
++#ifdef __KERNEL__
++#include <linux/types.h>
++typedef u32 dm_u32;
++#else
++#include <stddef.h>
++#include <stdint.h>
++typedef uint32_t dm_u32;
++#endif
++
++struct dm_domain_entry {
++    dm_u32 offset;
++    dm_u32 length;
++};
++
++static inline unsigned char dm_fold(unsigned char c)
++{
++    return c >= 'A' && c <= 'Z' ? c + ('a' - 'A') : c;
++}
++
++/* Text keys retain IP/CIDR strings accepted by the policy generator. */
++static inline int dm_domain_valid(const char *s, size_t len)
++{
++    size_t i;
++    if (!len || len >= 253)
++        return 0;
++    for (i = 0; i < len; i++)
++        if (!s[i] || s[i] == '\n')
++            return 0;
++    return 1;
++}
++
++static inline int dm_key_cmp(const char *a, size_t alen, const char *b, size_t blen)
++{
++    size_t i, n = alen < blen ? alen : blen;
++    for (i = 0; i < n; i++) {
++        int d = (int)dm_fold(a[i]) - (int)dm_fold(b[i]);
++        if (d)
++            return d;
++    }
++    return alen < blen ? -1 : alen != blen;
++}
++
++static inline int dm_index_match(const struct dm_domain_entry *entries,
++                                dm_u32 count, const char *arena,
++                                const char *query, size_t len)
++{
++    size_t start = 0;
++    for (;;) {
++        dm_u32 lo = 0, hi = count;
++        while (lo < hi) {
++            dm_u32 mid = lo + (hi - lo) / 2;
++            const struct dm_domain_entry *e = &entries[mid];
++            int cmp = dm_key_cmp(arena + e->offset, e->length,
++                                 query + start, len - start);
++            if (!cmp)
++                return 1;
++            if (cmp < 0)
++                lo = mid + 1;
++            else
++                hi = mid;
++        }
++        while (start < len && query[start] != '.')
++            start++;
++        if (start == len)
++            return 0;
++        start++;
++    }
++}
++#endif
+--- a/src/ordered-policy.c
++++ b/src/ordered-policy.c
+@@ -0,0 +1,209 @@
++/* Consume VPN's already resolved, ordered rules; no UCI or runtime compiler. */
++#include "ordered-policy.h"
++#include "app-rulepack.h"
++#include "domain_index.h"
++#include <errno.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#include <sys/stat.h>
++
++#define POLICY_MAX_BYTES (8U * 1024U * 1024U)
++#define POLICY_MAX_RULES 1024U
++#define SOURCE_GATE_MARK 0x20000000U
++
++struct policy_rule {
++  uint32_t id, mark, flags, domains, bytes;
++  struct dm_domain_entry *entries;
++  char *arena;
++  struct app_bitmap apps;
++};
++
++struct policy_scope { uint32_t id; unsigned char *eligible; };
++
++struct ordered_policy {
++  struct app_rulepack *pack;
++  size_t count, allocated, scope_count;
++  struct policy_scope *scopes;
++  struct policy_rule *rules;
++};
++
++void ordered_policy_close(struct ordered_policy *p)
++{
++  size_t i;
++  if (!p) return;
++  for (i = 0; i < p->count; i++) {
++    free(p->rules[i].entries); free(p->rules[i].arena);
++  }
++  for (i = 0; i < p->scope_count; i++) free(p->scopes[i].eligible);
++  free(p->scopes);
++  free(p->rules); app_rulepack_close(p->pack); free(p);
++}
++
++static void *allocate(struct ordered_policy *p, size_t n, size_t size)
++{
++  size_t bytes;
++  if (n && size > POLICY_MAX_BYTES / n) return NULL;
++  bytes = n * size;
++  if (bytes > POLICY_MAX_BYTES - p->allocated) return NULL;
++  p->allocated += bytes;
++  return calloc(bytes ? bytes : 1, 1);
++}
++
++/* Require complete records and canonical unsigned decimal numbers. */
++static int line(FILE *f, char text[512])
++{
++  size_t n;
++  if (!fgets(text, 512, f) || !(n = strlen(text)) || text[n-1] != '\n') return 0;
++  text[n-1] = 0;
++  return !strchr(text, '\r');
++}
++
++static int numbers(const char *text, uint64_t *values, size_t count)
++{
++  size_t i;
++  for (i = 0; i < count; i++) {
++    char *end;
++    if (*text < '0' || *text > '9') return 0;
++    errno = 0; values[i] = strtoull(text, &end, 10);
++    if (errno || end == text || (i+1 == count ? *end != 0 : *end != ' ')) return 0;
++    text = end + (i+1 != count);
++  }
++  return 1;
++}
++
++struct ordered_policy *ordered_policy_open(const char *path, const char *pack_path)
++{
++  struct ordered_policy *p = NULL;
++  struct stat st;
++  FILE *f = fopen(path, "r");
++  char text[512], error[128];
++  uint64_t v[7], revision, scopes;
++  size_t i, j;
++  int saw_apps = 0;
++  if (!f) return NULL;
++  if (fstat(fileno(f), &st) || !S_ISREG(st.st_mode) || st.st_size <= 0 ||
++      st.st_size > POLICY_MAX_BYTES || !line(f, text) || strncmp(text, "POLICY ", 7) ||
++      !numbers(text+7, v, 4) || v[0] != 2 || v[1] > POLICY_MAX_RULES || v[3] > POLICY_MAX_RULES) goto fail;
++  revision = v[2]; scopes = v[3];
++  if (!(p = calloc(1, sizeof(*p)))) goto fail;
++  p->count = v[1];
++  if (!(p->rules = allocate(p, p->count, sizeof(*p->rules)))) { p->count = 0; goto fail; }
++  if (!(p->scopes = allocate(p, scopes, sizeof(*p->scopes)))) goto fail;
++  p->scope_count = scopes;
++  if (revision) {
++    p->pack = app_rulepack_open(pack_path, error, sizeof(error));
++    if (!p->pack || app_rulepack_revision(p->pack) != revision) goto fail;
++  }
++  for (i = 0; i < p->count; i++) {
++    struct policy_rule *r = &p->rules[i];
++    size_t offset = 0;
++    if (!line(f, text) || strncmp(text, "RULE ", 5) || !numbers(text+5, v, 7)) goto fail;
++    for (j = 0; j < 7; j++) if (v[j] > UINT32_MAX) goto fail;
++    if (v[0] == UINT32_MAX || v[2] > 3 || v[3] != 0 || v[4] != 0 ||
++        v[5] > POLICY_MAX_BYTES / sizeof(*r->entries) || v[6] > POLICY_MAX_BYTES) goto fail;
++    r->id=v[0]; r->mark=v[1]; r->flags=v[2];
++    r->domains=v[5]; r->bytes=v[6];
++    for (j = 0; j < i; j++) if (p->rules[j].id == r->id) goto fail;
++    if (!(r->entries=allocate(p,r->domains,sizeof(*r->entries))) ||
++        !(r->arena=allocate(p,r->bytes,1))) goto fail;
++    if (!line(f,text)) goto fail;
++    while (!strncmp(text,"A ",2)) {
++      unsigned int id;
++      if (!p->pack || !numbers(text+2,v,1) || v[0]>=app_rulepack_app_count(p->pack)) goto fail;
++      id=v[0];
++      if (app_bitmap_test(&r->apps,id)) goto fail;
++      r->apps.words[id/64] |= (uint64_t)1 << (id%64);
++      saw_apps=1;
++      if (!line(f,text)) goto fail;
++    }
++    if (!app_bitmap_empty(&r->apps) && (r->domains || (r->flags & 2) || r->mark==SOURCE_GATE_MARK)) goto fail;
++    for (j = 0; j < r->domains; j++) {
++      size_t n;
++      if (strncmp(text,"D ",2) || !dm_domain_valid(text+2,n=strlen(text+2)) ||
++          n+1 > r->bytes-offset) goto fail;
++      if (j && dm_key_cmp(r->arena+r->entries[j-1].offset,r->entries[j-1].length,text+2,n)>=0) goto fail;
++      r->entries[j].offset=offset; r->entries[j].length=n;
++      memcpy(r->arena+offset,text+2,n+1); offset+=n+1;
++      if (!line(f,text)) goto fail;
++    }
++    if (strcmp(text,"END") || offset!=r->bytes) goto fail;
++  }
++  for (i=0; i<p->scope_count; i++) {
++    struct policy_scope *scope=&p->scopes[i];
++    if (!line(f,text) || strncmp(text,"SCOPE ",6) || !numbers(text+6,v,1) ||
++        !v[0] || v[0]>UINT32_MAX) goto fail;
++    scope->id=v[0];
++    for (j=0; j<i; j++) if (p->scopes[j].id==scope->id) goto fail;
++    if (!(scope->eligible=allocate(p,p->count,1))) goto fail;
++    for (j=0; j<p->count; j++) {
++      int bit=fgetc(f);
++      if (bit!='0' && bit!='1') goto fail;
++      scope->eligible[j]=bit=='1';
++    }
++    if (fgetc(f)!='\n') goto fail;
++  }
++  if (!!revision != !!saw_apps || fgetc(f)!=EOF || ferror(f)) goto fail;
++  if (fclose(f)) { ordered_policy_close(p); return NULL; }
++  return p;
++fail:
++  fclose(f); ordered_policy_close(p); return NULL;
++}
++
++static const unsigned char *scope_rules(const struct ordered_policy *p, uint32_t id)
++{
++  size_t i;
++  for (i=0; p && i<p->scope_count; i++)
++    if (p->scopes[i].id==id) return p->scopes[i].eligible;
++  return NULL;
++}
++
++int ordered_policy_managed(const struct ordered_policy *p, uint32_t scope)
++{
++  size_t i;
++  const unsigned char *eligible=scope_rules(p,scope);
++  if (!eligible) return -1;
++  for (i=0; i<p->count; i++)
++    if (eligible[i] && p->rules[i].mark==SOURCE_GATE_MARK) return 1;
++  return 0;
++}
++
++int ordered_policy_select(const struct ordered_policy *p, uint32_t scope,
++                          const char *const *names, size_t count, struct policy_result *out)
++{
++  const unsigned char *eligible=scope_rules(p,scope);
++  struct app_bitmap all={{0,0}}, bits;
++  size_t i;
++  if (!out) return 0;
++  memset(out,0,sizeof(*out));
++  if (!p || !eligible || !names || !count || count>9) return 0;
++  for (i=0; i<count; i++) {
++    if (!names[i] || !dm_domain_valid(names[i],strlen(names[i]))) return 0;
++    if (p->pack) {
++      app_bitmap_clear(&bits);
++      /* A zero return means no match, not an invalid policy. */
++      app_rulepack_match_domain(p->pack,names[i],&bits); app_bitmap_or(&all,&bits);
++    }
++  }
++  for (i=0; i<p->count; i++) {
++    const struct policy_rule *r=&p->rules[i];
++    int match, app=!app_bitmap_empty(&r->apps);
++    if (r->mark==SOURCE_GATE_MARK || !eligible[i]) continue;
++    match=app ? !!((all.words[0]&r->apps.words[0])|(all.words[1]&r->apps.words[1])) :
++      dm_index_match(r->entries,r->domains,r->arena,names[0],strlen(names[0]));
++    if (match != !!(r->flags&2)) {
++      out->matched=1; out->application=app; out->rule_id=r->id; out->mark=r->mark;
++      return 1; /* mark zero is a real terminal decision. */
++    }
++  }
++  return 1;
++}
++
++int ordered_policy_has_app(const struct ordered_policy *policy, uint32_t id)
++{
++  size_t i;
++  if (policy) for (i = 0; i < policy->count; i++)
++    if (policy->rules[i].id == id && !app_bitmap_empty(&policy->rules[i].apps)) return 1;
++  return 0;
++}
++
+--- a/src/ordered-policy.h
++++ b/src/ordered-policy.h
+@@ -0,0 +1,20 @@
++#ifndef ORDERED_POLICY_H
++#define ORDERED_POLICY_H
++#include <stddef.h>
++#include <stdint.h>
++
++struct ordered_policy;
++struct policy_result {
++  uint32_t rule_id, mark;
++  int matched, application;
++};
++struct ordered_policy *ordered_policy_open(const char *path, const char *pack_path);
++void ordered_policy_close(struct ordered_policy *policy);
++/* 1 application scope; -1 unknown scope; 0 ordinary scope. */
++int ordered_policy_managed(const struct ordered_policy *, uint32_t scope);
++/* names[0] is QNAME; subsequent names are related CNAME targets only.
++   Ordinary domain rules continue to match QNAME, not CNAME targets. */
++int ordered_policy_select(const struct ordered_policy *, uint32_t scope,
++                          const char *const *names, size_t count, struct policy_result *);
++int ordered_policy_has_app(const struct ordered_policy *, uint32_t);
++#endif
