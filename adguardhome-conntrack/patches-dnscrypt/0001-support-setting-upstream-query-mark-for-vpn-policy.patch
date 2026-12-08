@@ -4,14 +4,22 @@ Date: Mon, 23 Nov 2026 17:35:31 +0800
 Subject: [PATCH] 0001-support-setting-upstream-query-mark-for-vpn-policy
 
 ---
- client.go | 9 +++++++--
- 1 file changed, 7 insertions(+), 2 deletions(-)
+ client.go | 21 +++++++++++++++++++--
+ 1 file changed, 19 insertions(+), 2 deletions(-)
 
 diff --git a/client.go b/client.go
-index a6f34e6..93556cb 100644
+index a6f34e6..da7103b 100644
 --- a/client.go
 +++ b/client.go
-@@ -56,6 +56,11 @@ type ClientConfig struct {
+@@ -9,6 +9,7 @@ import (
+ 	"log/slog"
+ 	"net"
+ 	"strings"
++	"time"
+ 
+ 	"github.com/AdguardTeam/golibs/errors"
+ 	"github.com/AdguardTeam/golibs/logutil/slogutil"
+@@ -56,6 +57,11 @@ type ClientConfig struct {
  	// UDPSize is the maximum size of a DNS response (or query) this client
  	// can send or receive.  If not set, we use [dns.MinMsgSize] by default.
  	UDPSize int
@@ -23,7 +31,7 @@ index a6f34e6..93556cb 100644
  }
  
  // Client is a DNSCrypt resolver client.
-@@ -70,7 +75,7 @@ type Client struct {
+@@ -70,7 +76,7 @@ type Client struct {
  func NewClient(conf *ClientConfig) (c *Client) {
  	return &Client{
  		logger:  cmp.Or(conf.Logger, slog.Default()),
@@ -32,12 +40,23 @@ index a6f34e6..93556cb 100644
  		proto:   conf.Proto,
  		udpSize: cmp.Or(conf.UDPSize, dns.MinMsgSize),
  	}
-@@ -304,7 +309,7 @@ func (c *Client) fetchCert(
+@@ -304,7 +310,18 @@ func (c *Client) fetchCert(
  
  	query := &dns.Msg{}
  	query.SetQuestion(providerName, dns.TypeTXT)
 -	client := dns.Client{Net: string(c.proto), UDPSize: uint16(defaultUDPSize)}
-+	client := dns.Client{Dialer: c.dialer, Net: string(c.proto), UDPSize: uint16(defaultUDPSize)}
++
++	var timeout time.Duration
++	if deadline, ok := ctx.Deadline(); ok {
++		timeout = time.Until(deadline)
++	}
++
++	client := dns.Client{
++		Dialer:  c.dialer,
++		Net:     string(c.proto),
++		Timeout: timeout,
++		UDPSize: uint16(defaultUDPSize),
++	}
  	r, _, err := client.ExchangeContext(ctx, query, stamp.ServerAddrStr)
  	if err != nil {
  		return nil, fmt.Errorf("sending dns query: %w", err)
