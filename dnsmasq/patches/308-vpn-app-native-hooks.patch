@@ -135,7 +135,7 @@
  
 +#include "dns-native-policy.h"
  struct frec {
-+  struct dns_policy_context sdk23916_policy;
++  struct dns_policy_context app_policy;
 +  unsigned int sdk23916_requeried;
 +  unsigned int sdk23916_mark; /* Isolated experiment: per-request exit. */
    struct frec_src {
@@ -208,8 +208,8 @@
        /* table full - flags == 0, return REFUSED */
  
        forward->flags = fwd_flags;
-+      memset(&forward->sdk23916_policy, 0, sizeof(forward->sdk23916_policy));
-+      if (policy) forward->sdk23916_policy = *policy;
++      memset(&forward->app_policy, 0, sizeof(forward->app_policy));
++      if (policy) forward->app_policy = *policy;
 +      forward->sdk23916_mark = policy && policy->managed ? policy->selected.mark : daemon->outgoing_mark;
 +      forward->sdk23916_requeried = 0;
  
@@ -226,7 +226,7 @@
 +              if (!native_mark && option_bool(OPT_CONNTRACK))
 +                get_incoming_mark(&forward->frec_src.source, &forward->frec_src.dest, 0, &native_mark);
 +#endif
-+              if (forward->sdk23916_policy.managed) native_mark = forward->sdk23916_mark;
++              if (forward->app_policy.managed) native_mark = forward->sdk23916_mark;
 +              if (setsockopt(fd, SOL_SOCKET, SO_MARK, &native_mark, sizeof(native_mark)) == -1)
 +                { flags = 0; ede = EDE_NETERR; goto reply; }
 +            }
@@ -287,10 +287,10 @@
 +/* Reuse CNAME exit selection for UDP and completed DNSSEC TCP answers. */
 +static int policy_retry(struct frec *forward, struct dns_header *header, ssize_t n, time_t now)
 +{
-+  if (forward->sdk23916_policy.managed)
++  if (forward->app_policy.managed)
 +    {
 +      struct policy_result selected;
-+      int decision = dns_policy_answer(header, n, &forward->sdk23916_policy, &selected);
++      int decision = dns_policy_answer(header, n, &forward->app_policy, &selected);
 +      if (decision < 0 || (decision > 0 && selected.mark != forward->sdk23916_mark && forward->sdk23916_requeried))
 +        {
 +          n = dns_policy_failure(header, n);
@@ -300,7 +300,7 @@
 +        }
 +      else if (decision > 0)
 +        {
-+          forward->sdk23916_policy.selected = selected;
++          forward->app_policy.selected = selected;
 +          if (selected.mark != forward->sdk23916_mark)
 +            {
 +              forward->sdk23916_mark = selected.mark;
@@ -317,48 +317,42 @@
  }
  
  #ifdef HAVE_DNSSEC
-@@ -936,14 +989,13 @@
+@@ -936,7 +989,8 @@
  		  if (status != STAT_OK)
  		    orig->work_counter++;
  		  
 -		  /* NOTE: Can't move connection marks from UDP to TCP */
-+		  forward->flags |= FREC_GONE_TO_TCP;
++		  if (forward->app_policy.managed)
++		    forward->flags |= FREC_GONE_TO_TCP;
  		  plen = forward->stash_len;
  		  status = swap_to_tcp(forward, now, status, header, &plen, daemon->namebuff, forward->class, forward->sentto, &orig->work_counter, &orig->validate_counter);
  		  
- 		  /* We forked a new process. pop_and_retry_query() will be called when is completes. */
- 		  if (STAT_ISEQUAL(status, STAT_ASYNC))
- 		    {
--		      forward->flags |=  FREC_GONE_TO_TCP;
- 		      return;
- 		    }
- 		}
-@@ -1032,6 +1084,8 @@
+@@ -1032,6 +1086,8 @@
  					      daemon->keyname, forward->class, get_id(),
  					      STAT_ISEQUAL(status, STAT_NEED_KEY) ? T_DNSKEY : T_DS)) && 
  		  (fd = allocate_rfd(&rfds, server)) != -1 &&
-+                  (!forward->sdk23916_policy.managed ||
++                  (!forward->app_policy.managed ||
 +                   setsockopt(fd, SOL_SOCKET, SO_MARK, &forward->sdk23916_mark, sizeof(forward->sdk23916_mark)) == 0) &&
  		  (newstash = blockdata_alloc((char *)header, nn)) &&
  		  (new = get_new_frec(now, server, 1)))
  		{
-@@ -1072,7 +1126,7 @@
+@@ -1072,7 +1128,7 @@
  		  daemon->srv_save = NULL;
  		  
  #ifdef HAVE_CONNTRACK
 -		  if (option_bool(OPT_CONNTRACK))
-+		  if (!forward->sdk23916_policy.managed && option_bool(OPT_CONNTRACK))
++		  if (!forward->app_policy.managed && option_bool(OPT_CONNTRACK))
  		    set_outgoing_mark(orig, fd);
  #endif
  
-@@ -1241,13 +1295,16 @@
+@@ -1241,13 +1297,16 @@
  	return;
  #endif
        
 -  if ((RCODE(header) == REFUSED || RCODE(header) == SERVFAIL) && forward->forwardall == 0)
 +  if (policy_retry(forward, header, n, now)) return;
 +
-+  if (!(forward->sdk23916_policy.managed && forward->sdk23916_requeried) &&
++  if (!(forward->app_policy.managed && forward->sdk23916_requeried) &&
 +      (RCODE(header) == REFUSED || RCODE(header) == SERVFAIL) && forward->forwardall == 0)
      /* for broken servers, attempt to send to another one. */
      {
@@ -370,12 +364,12 @@
        return;
      }
  
-@@ -1411,6 +1468,17 @@
+@@ -1411,6 +1470,17 @@
      daemon->metrics[METRIC_WORK_HWM] = daemon->limit[LIMIT_WORK] - forward->work_counter;
  #endif
    
 +#ifdef HAVE_DNSSEC
-+  if (forward->flags & FREC_GONE_TO_TCP)
++  if (forward->app_policy.managed && (forward->flags & FREC_GONE_TO_TCP))
 +    {
 +      forward->flags &= ~FREC_GONE_TO_TCP;
 +      /* The saved packet is still the original query. Recheck only a valid
@@ -388,16 +382,16 @@
    if (option_bool(OPT_NO_REBIND))
      check_rebind = !(forward->flags & FREC_NOREBIND);
    
-@@ -1428,7 +1496,7 @@
+@@ -1428,7 +1498,7 @@
    if ((nn = process_reply(header, now, forward->sentto, (size_t)n, check_rebind, no_cache_dnssec, cache_secure, bogusanswer, 
  			  forward->flags & FREC_AD_QUESTION, forward->flags & FREC_DO_QUESTION, 
  			  !(forward->flags & FREC_HAS_PHEADER), &forward->frec_src.source,
 -			  ((unsigned char *)header) + daemon->edns_pktsz, ede)))
-+			  ((unsigned char *)header) + daemon->edns_pktsz, ede, &forward->sdk23916_policy)))
++			  ((unsigned char *)header) + daemon->edns_pktsz, ede, &forward->app_policy)))
      {
        struct frec_src *src, *prev;
        int do_trunc;
-@@ -1566,6 +1634,7 @@
+@@ -1566,6 +1636,7 @@
   
  void receive_query(struct listener *listen, time_t now)
  {
@@ -405,16 +399,7 @@
    struct dns_header *header = (struct dns_header *)daemon->packet;
    union mysockaddr source_addr;
    unsigned char *pheader;
-@@ -1906,7 +1975,7 @@
-       allowed = is_query_allowed_for_mark((u32)mark, daemon->namebuff);
- #endif
-   
--  if (0);
-+  if (ede != EDE_UNSET) m = 0;
- #ifdef HAVE_CONNTRACK
-   else if (!allowed)
-     {
-@@ -1930,8 +1999,14 @@
+@@ -1930,8 +2001,14 @@
    else
      {
        int cacheable;
@@ -430,7 +415,7 @@
        saved_question = blockdata_alloc((char *) header, (size_t)n);
  
        if (!cacheable)
-@@ -2010,7 +2085,7 @@
+@@ -2010,7 +2087,7 @@
        saved_question = NULL;
  
        forward_query(fd, &source_addr, &dst_addr, if_index, header, (size_t)n,
@@ -439,7 +424,7 @@
      }
  
    blockdata_free(saved_question);
-@@ -2020,7 +2095,7 @@
+@@ -2020,7 +2097,7 @@
  /* Send query in packet, qsize to a server determined by first,last,start and
     get the reply. return reply size. */
  static ssize_t tcp_talk(int first, int last, int start, unsigned char *packet,  size_t qsize,
@@ -448,7 +433,7 @@
  {
    int firstsendto = -1;
    u16 *length = (u16 *)packet;
-@@ -2071,17 +2146,27 @@
+@@ -2071,17 +2148,35 @@
        
        *length = htons(qsize);
        
@@ -474,15 +459,23 @@
 -#endif			  
 -	  if (daemon->outgoing_mark)
 +          /* A selected policy exit, including mark zero, overrides the instance. */
-+          if (have_mark && setsockopt(serv->tcpfd, SOL_SOCKET, SO_MARK,
-+                                     &mark, sizeof(mark)) == -1)
-+            { close(serv->tcpfd); serv->tcpfd = -1; continue; }
++          if (have_mark)
++            {
++              int rc = setsockopt(serv->tcpfd, SOL_SOCKET, SO_MARK,
++                                  &mark, sizeof(mark));
++              if (rc == -1 && policy_mark)
++                {
++                  close(serv->tcpfd);
++                  serv->tcpfd = -1;
++                  continue;
++                }
++            }
 +			  
 +	  if (!policy_mark && daemon->outgoing_mark)
  	    setsockopt(serv->tcpfd, SOL_SOCKET, SO_MARK, &daemon->outgoing_mark, sizeof(unsigned int));
  
  	  if ((!local_bind(serv->tcpfd,  &serv->source_addr, serv->interface, 0, 1)))
-@@ -2181,7 +2266,7 @@
+@@ -2181,7 +2276,7 @@
     Resend the query (in header) via TCP */
  int tcp_from_udp(time_t now, int status, struct dns_header *header, ssize_t *plenp, 
  		 int class, char *name, struct server *server, 
@@ -491,24 +484,24 @@
  {
    unsigned char *packet = whine_malloc(65536 + MAXDNAME + RRFIXEDSZ + sizeof(u16));
    struct dns_header *new_header = (struct dns_header *)&packet[2];
-@@ -2213,11 +2298,14 @@
+@@ -2213,11 +2308,14 @@
  	log_query_mysockaddr(F_NOEXTRA | F_DNSSEC | F_SERVER, name, &server->addr,
  			     STAT_ISEQUAL(status, STAT_NEED_KEY) ? "dnssec-query[DNSKEY]" : "dnssec-query[DS]", 0);
  
 -      if ((n = tcp_talk(first, last, start, packet, n, 0, 0, &server)) == 0)
-+      if ((n = tcp_talk(first, last, start, packet, n, forward->sdk23916_policy.managed,
-+                        forward->sdk23916_mark, forward->sdk23916_policy.managed, &server)) == 0)
++      if ((n = tcp_talk(first, last, start, packet, n, forward->app_policy.managed,
++                        forward->sdk23916_mark, forward->app_policy.managed, &server)) == 0)
  	new_status = STAT_ABANDONED;
        else
  	{
 -	  new_status = tcp_key_recurse(now, status, new_header, n, class, daemon->namebuff, daemon->keyname, server, 0, 0, keycount, validatecount);
 +	  new_status = tcp_key_recurse(now, status, new_header, n, class, daemon->namebuff, daemon->keyname, server,
-+                                       forward->sdk23916_policy.managed, forward->sdk23916_mark,
-+                                       forward->sdk23916_policy.managed, keycount, validatecount);
++                                       forward->app_policy.managed, forward->sdk23916_mark,
++                                       forward->app_policy.managed, keycount, validatecount);
  	  
  	  if (STAT_ISEQUAL(status, STAT_OK))
  	    {
-@@ -2256,7 +2344,7 @@
+@@ -2256,7 +2354,7 @@
  /* Recurse down the key hierarchy */
  static int tcp_key_recurse(time_t now, int status, struct dns_header *header, size_t n, 
  			   int class, char *name, char *keyname, struct server *server, 
@@ -517,7 +510,7 @@
  {
    int first, last, start, new_status;
    unsigned char *packet = NULL;
-@@ -2317,7 +2405,7 @@
+@@ -2317,7 +2415,7 @@
  	  break;
  	}
        
@@ -526,7 +519,7 @@
  	{
  	  new_status = STAT_ABANDONED;
  	  break;
-@@ -2330,7 +2418,7 @@
+@@ -2330,7 +2428,7 @@
  			   STAT_ISEQUAL(new_status, STAT_NEED_KEY) ? "dnssec-query[DNSKEY]" : "dnssec-query[DS]", 0);
        
        new_status = tcp_key_recurse(now, new_status, new_header, m, class, name, keyname, server,
@@ -535,7 +528,7 @@
        
        daemon->log_display_id = log_save;
        
-@@ -2354,6 +2442,8 @@
+@@ -2354,6 +2452,8 @@
  unsigned char *tcp_request(int confd, time_t now,
  			   union mysockaddr *local_addr, struct in_addr netmask, int auth_dns)
  {
@@ -544,7 +537,7 @@
    size_t size = 0, saved_size = 0;
    int norebind = 0;
  #ifdef HAVE_CONNTRACK
-@@ -2479,6 +2569,11 @@
+@@ -2479,6 +2579,11 @@
  		}
  
  	      size = add_edns0_config(header, size, ((unsigned char *) header) + 65536, &peer_addr, now, &cacheable);
@@ -556,7 +549,7 @@
  
  #ifdef HAVE_CONNTRACK
  	      /* Get connection mark of incoming query to set on outgoing connections. */
-@@ -2630,7 +2725,30 @@
+@@ -2630,7 +2735,30 @@
  #endif
  		  
  		  /* Loop round available servers until we succeed in connecting to one. */
@@ -588,7 +581,7 @@
  		    ede = EDE_NETERR;
  		  else
  		    {
-@@ -2652,7 +2770,7 @@
+@@ -2652,7 +2780,7 @@
  			      int keycount = daemon->limit[LIMIT_WORK]; /* Limit to number of DNSSEC questions, to catch loops and avoid filling cache. */
  			      int validatecount = daemon->limit[LIMIT_CRYPTO]; 
  			      int status = tcp_key_recurse(now, STAT_OK, header, m, 0, daemon->namebuff, daemon->keyname, 
@@ -597,7 +590,7 @@
  			      char *result, *domain = "result";
  			      
  			      union all_addr a;
-@@ -2710,7 +2828,7 @@
+@@ -2710,7 +2838,7 @@
  		      
  		      m = process_reply(header, now, serv, (unsigned int)m, 
  					option_bool(OPT_NO_REBIND) && !norebind, no_cache_dnssec, cache_secure, bogusanswer,
