@@ -1393,12 +1393,6 @@ service_triggers()
 	config_foreach add_interface_trigger relay
 }
 
-restart()
-{
-	stop "$@"
-	start "$@"
-}
-
 boot()
 {
 	BOOT=1
