@@ -174,6 +174,18 @@ static int lua_iwinfo_assoclist(lua_State *L)
         lua_pushinteger(L, e->rx_rate.mhz);
         lua_setfield(L, -2, "rx_mhz");
 
+#ifdef IWINFO_SUPPORTS_MLO
+        lua_pushinteger(L, e->isi_is_mlo);
+        lua_setfield(L, -2, "is_mlo");
+
+        char mldmac[18];
+        snprintf(mldmac, sizeof(mldmac), "%02X:%02X:%02X:%02X:%02X:%02X",
+                 e->isi_mldaddr[0], e->isi_mldaddr[1], e->isi_mldaddr[2],
+                 e->isi_mldaddr[3], e->isi_mldaddr[4], e->isi_mldaddr[5]);
+        lua_pushstring(L, mldmac);
+        lua_setfield(L, -2, "mldmac");
+#endif
+
         lua_setfield(L, -2, macstr);
     }
 
