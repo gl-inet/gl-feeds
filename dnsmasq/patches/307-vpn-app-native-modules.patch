@@ -732,23 +732,38 @@
 +#endif
 --- a/src/dns-native-policy.c
 +++ b/src/dns-native-policy.c
-@@ -0,0 +1,128 @@
+@@ -0,0 +1,143 @@
 +#include "dnsmasq.h"
 +
 +static struct ordered_policy *native_policy;
 +
 +static uint32_t native_generation;
++static int use_nftset;
++
++int dns_policy_nftset(void) { return use_nftset; }
 +
 +void dns_policy_init(void)
 +{
-+  const char *path = getenv("SDK23916_POLICY");
-+  const char *pack = getenv("SDK23916_RULEPACK");
-+  const char *generation = getenv("SDK23916_GENERATION");
++  const char *path = getenv("APP_POLICY_FILE");
++  const char *pack = getenv("APP_POLICY_RULEPACK");
++  const char *generation = getenv("APP_POLICY_GENERATION");
 +  char *end;
 +  unsigned long value;
 +  if (!path) return;
-+#if !defined(HAVE_CONNTRACK) || !defined(HAVE_LINUX_IPSET)
-+  die("application policy requires conntrack and Linux ipset support", NULL, EC_BADCONF);
++#ifndef HAVE_CONNTRACK
++  die("application policy requires conntrack support", NULL, EC_BADCONF);
++#endif
++  if (getenv("APP_POLICY_NFTSET"))
++    {
++#ifdef HAVE_NFTSET
++      use_nftset = 1;
++#else
++      die("application policy requires nftset support", NULL, EC_BADCONF);
++#endif
++    }
++#ifndef HAVE_LINUX_IPSET
++  else
++    die("application policy requires Linux ipset support", NULL, EC_BADCONF);
 +#endif
 +  if (!generation || !*generation || strspn(generation, "0123456789") != strlen(generation))
 +    die("invalid application policy generation", NULL, EC_BADCONF);
@@ -863,7 +878,7 @@
 +}
 --- a/src/dns-native-policy.h
 +++ b/src/dns-native-policy.h
-@@ -0,0 +1,34 @@
+@@ -0,0 +1,38 @@
 +#ifndef DNS_NATIVE_POLICY_H
 +#define DNS_NATIVE_POLICY_H
 +#include "ordered-policy.h"
@@ -874,6 +889,7 @@
 +};
 +void dns_policy_init(void);
 +int dns_policy_enabled(void);
++int dns_policy_nftset(void);
 +int dns_policy_has_app(uint32_t);
 +uint32_t dns_policy_generation(void);
 +int get_policy_mark(union mysockaddr *, union all_addr *, int, unsigned int *);
@@ -896,11 +912,14 @@
 +int dns_policy_collect(struct dns_policy_batch *, const union all_addr *, int);
 +int dns_policy_commit(struct dns_policy_batch *);
 +int dns_policy_sets_receive(int);
++#ifdef HAVE_NFTSET
++int dns_policy_write_nftset(const struct dns_policy_ip *, size_t, uint64_t);
++#endif
 +
 +#endif
 --- a/src/dns-policy-sets.c
 +++ b/src/dns-policy-sets.c
-@@ -0,0 +1,91 @@
+@@ -0,0 +1,95 @@
 +/* Dynamic answers use permanent kernel entries, as ordinary domain routing.
 +   VPN clears changed selections; the parent confirms all UDP/TCP writes. */
 +#include "dnsmasq.h"
@@ -908,7 +927,7 @@
 +#ifdef HAVE_LINUX_IPSET
 +static int set_name(char name[32], uint32_t id, int family)
 +{
-+  const char *prefix = getenv("SDK23916_IPSET_PREFIX");
++  const char *prefix = getenv("APP_POLICY_IPSET_PREFIX");
 +  int n = snprintf(name, 32, "%s%u%s", prefix ? prefix : "dst_net", id, family == 6 ? "_6" : "");
 +  return n > 0 && n < 32;
 +}
@@ -956,6 +975,10 @@
 +  for (i = 0; i < count; i++)
 +    if (!dns_policy_has_app(items[i].tunnel_id) ||
 +        (items[i].family != 4 && items[i].family != 6)) return 0;
++#ifdef HAVE_NFTSET
++  if (dns_policy_nftset())
++    return dns_policy_write_nftset(items, count, deadline);
++#endif
 +  for (i = 0; i < count; i++)
 +    if (!write_address(&items[i], deadline)) return 0;
 +  return 1;
