@@ -88,7 +88,7 @@
    cap_user_header_t hdr = NULL;
    cap_user_data_t data = NULL;
 -  int need_cap_net_admin = 0;
-+  int need_cap_net_admin = getenv("SDK23916_POLICY") != NULL;
++  int need_cap_net_admin = getenv("APP_POLICY_FILE") != NULL;
    int need_cap_net_raw = 0;
    int need_cap_net_bind_service = 0;
    int have_cap_chown = 0;
@@ -105,9 +105,16 @@
  
  #ifdef HAVE_IPSET
 -  if (daemon->ipsets)
-+  if (daemon->ipsets || dns_policy_enabled())
++  if (daemon->ipsets || (dns_policy_enabled() && !dns_policy_nftset()))
      {
        ipset_init();
+ #  ifdef HAVE_LINUX_NETWORK
+@@ -360,5 +361,5 @@
+ #ifdef HAVE_NFTSET
+-  if (daemon->nftsets)
++  if (daemon->nftsets || dns_policy_nftset())
+     {
+       nftset_init();
  #  ifdef HAVE_LINUX_NETWORK
 @@ -2043,7 +2044,7 @@
        
@@ -219,7 +226,7 @@
  #endif
  	  if (daemon->outgoing_mark)
  	    setsockopt(fd, SOL_SOCKET, SO_MARK, &daemon->outgoing_mark, sizeof(unsigned int));
-+          if (getenv("SDK23916_POLICY"))
++          if (getenv("APP_POLICY_FILE"))
 +            {
 +              unsigned int native_mark = daemon->outgoing_mark;
 +#ifdef HAVE_CONNTRACK
@@ -757,3 +764,48 @@
  #ifdef HAVE_CONNTRACK
    UBUS_METHOD("set_connmark_allowlist", ubus_handle_set_connmark_allowlist, set_connmark_allowlist_policy),
  #endif
+--- a/src/nftset.c
++++ b/src/nftset.c
+@@ -38,2 +38,42 @@
+   nft_ctx_buffer_error(ctx);
++}
++
++/* Commit all addresses in a DNS answer in one nft transaction. */
++int dns_policy_write_nftset(const struct dns_policy_ip *items, size_t count, uint64_t deadline)
++{
++  size_t i, used = 0, capacity = count * (64 + INET6_ADDRSTRLEN);
++  char *commands = whine_malloc(capacity);
++  int ok = 0;
++
++  if (!commands)
++    return 0;
++
++  for (i = 0; i < count; i++)
++    {
++      char addr[INET6_ADDRSTRLEN];
++      int v6 = items[i].family == 6;
++      int len;
++
++      if (!inet_ntop(v6 ? AF_INET6 : AF_INET, items[i].address, addr, sizeof(addr)))
++        goto out;
++      len = snprintf(commands + used, capacity - used,
++                     "add element inet vpn_table dst_net%u%s { %s }\n",
++                     items[i].tunnel_id, v6 ? "_6" : "", addr);
++      if (len < 0 || (size_t)len >= capacity - used)
++        goto out;
++      used += len;
++    }
++
++  if (dns_policy_milliseconds() < deadline)
++    {
++      ok = nft_run_cmd_from_buffer(ctx, commands) == 0;
++      if (!ok)
++        {
++          const char *err = nft_ctx_get_error_buffer(ctx);
++          my_syslog(LOG_ERR, "application nftset update failed: %.200s", err ? err : "");
++        }
++    }
++ out:
++  free(commands);
++  return ok;
+ }

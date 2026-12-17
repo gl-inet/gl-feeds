@@ -953,8 +953,11 @@ vpn_app_policy_startup()
 	case "$generation" in ''|0|*[!0-9]*) return 1 ;; esac
 	runtime="$runtime_dir/current"
 	[ -r "$runtime/policy.txt" ] && [ -r "$rulepack" ] || return 1
-	procd_append_param env "SDK23916_POLICY=$runtime/policy.txt" \
-		"SDK23916_RULEPACK=$rulepack" "SDK23916_GENERATION=$generation"
+	procd_append_param env "APP_POLICY_FILE=$runtime/policy.txt" \
+		"APP_POLICY_RULEPACK=$rulepack" "APP_POLICY_GENERATION=$generation"
+	if command -v fw4 >/dev/null 2>&1; then
+		procd_append_param env "APP_POLICY_NFTSET=1"
+	fi
 	procd_add_jail_mount "$runtime" "$rulepack"
 }
 
