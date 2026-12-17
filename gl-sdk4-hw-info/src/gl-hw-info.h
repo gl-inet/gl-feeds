@@ -41,6 +41,7 @@ struct glinet_hw_info {
     u8 device_cert[CERT_LEN + 1];
     u8 *device_key;
     u8 usb_power_mode;
+    const char *device_color;
 };
 
 extern struct glinet_hw_info gl_hw_info;

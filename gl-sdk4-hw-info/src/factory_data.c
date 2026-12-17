@@ -170,6 +170,25 @@ static void make_device_country_code(struct device_node *np)
     create_proc_node("country_code", lookup_country(be16_to_cpu(country_code)));
 }
 
+static void make_device_color(struct device_node *np)
+{
+    u8 flag = 0;
+
+    if (!of_find_property(np, "device_color", NULL))
+        return;
+
+    gl_hw_info.device_color = "none";
+    if (of_property_count_strings(np, "device_color") == 2 &&
+        !parse_value(np, "device_color", &flag, sizeof(flag))) {
+        if (flag == 0x01)
+            gl_hw_info.device_color = "white";
+        else if (flag == 0x02)
+            gl_hw_info.device_color = "black";
+    }
+
+    create_proc_node("device_color", gl_hw_info.device_color);
+}
+
 static void make_usb_enable_code(struct device_node *np)
 {
 
@@ -304,6 +323,7 @@ void make_factory_data(struct device_node *np)
     make_device_sn_bak(np);
     make_device_cert(np);
     make_device_country_code(np);
+    make_device_color(np);
     make_device_submodel(np);
     make_firmware_type_flag(np);
     make_usb_enable_code(np);
