@@ -973,6 +973,157 @@ vpn_app_policy_startup()
 	procd_add_jail_mount "$runtime" "$rulepack"
 }
 
+# GoodBonding directional DNS split. The hook is deliberately confined to
+# generated configuration: dhcp/gl-dns UCI remains owned by the system DNS UI.
+GB_DNS_RUN_DIR=/var/run/goodbonding-dns
+GB_DNS_PROXY_SERVER=127.0.0.1#15353
+
+gb_dns_valid_ipv4() {
+	local ip="$1" old_ifs octet
+	case "$ip" in ''|*[!0-9.]*) return 1 ;; esac
+	old_ifs="$IFS"
+	IFS=.
+	set -- $ip
+	IFS="$old_ifs"
+	[ "$#" -eq 4 ] || return 1
+	for octet do
+		case "$octet" in ''|*[!0-9]*|????*) return 1 ;; esac
+		[ "$octet" -le 255 ] 2>/dev/null || return 1
+	done
+	return 0
+}
+
+gb_dns_parse_ipv4_server() {
+	local value="$1" ip port
+	case "$value" in */*|*:*) return 1 ;; esac
+	ip="${value%%#*}"
+	case "$value" in
+		*#*) port="${value##*#}" ;;
+		*) port=53 ;;
+	esac
+	case "$port" in ''|*#*|*[!0-9]*) return 1 ;; esac
+	[ "$port" -ge 1 ] 2>/dev/null && [ "$port" -le 65535 ] 2>/dev/null || return 1
+	gb_dns_valid_ipv4 "$ip" || return 1
+	printf '%s %s\n' "$ip" "$port"
+}
+
+gb_dns_loopback_server() {
+	case "$1" in 127.*|localhost|localhost#*|::1|::1#*) return 0 ;; esac
+	return 1
+}
+
+gb_dns_write_upstreams() {
+	local tmp server parsed
+	mkdir -p "$GB_DNS_RUN_DIR" || return 1
+	tmp="$GB_DNS_RUN_DIR/.upstreams.$$"
+	{
+		echo 'VERSION 1'
+		echo "MODE $GB_DNS_MODE"
+		if [ "$GB_DNS_MODE" = resolvfile ]; then
+			echo "PATH $GB_DNS_RESOLVFILE"
+		else
+			for server in $GB_DNS_UCI_SERVERS; do
+				parsed="$(gb_dns_parse_ipv4_server "$server" || true)"
+				[ -n "$parsed" ] && echo "SERVER $parsed"
+			done
+		fi
+	} >"$tmp" || {
+		rm -f "$tmp"
+		return 1
+	}
+	mv -f "$tmp" "$GB_DNS_RUN_DIR/upstreams"
+}
+
+gb_dns_write_state() {
+	local tmp
+	[ "$cfg" = "$DEFAULT_INSTANCE" ] || return 0
+	mkdir -p "$GB_DNS_RUN_DIR" || return 0
+	tmp="$GB_DNS_RUN_DIR/.state.$$"
+	printf 'inserted=%s\nreason=%s\n' "$GB_DNS_INSERT" "$GB_DNS_REASON" >"$tmp" 2>/dev/null &&
+		mv -f "$tmp" "$GB_DNS_RUN_DIR/state" 2>/dev/null
+	rm -f "$tmp"
+}
+
+# Evaluate the desired insertion before generating any upstream directives.
+# GB_DNS_INSERT is exactly 0 or 1; GB_DNS_REASON is stable machine-readable text.
+gb_dns_evaluate() {
+	local vpn_dir gb_servers gb_serversfile gb_noresolv server parsed usable
+	GB_DNS_INSERT=0
+	GB_DNS_REASON=disabled
+	GB_DNS_MODE=
+	GB_DNS_RESOLVFILE=
+	GB_DNS_UCI_SERVERS=
+
+	if [ "$cfg" != "$DEFAULT_INSTANCE" ]; then
+		GB_DNS_REASON=not_default_instance
+	elif [ -e /var/run/goodbonding-stopping ]; then
+		GB_DNS_REASON=stopping
+	elif [ "$(uci -q get goodbonding.main.enabled 2>/dev/null)" != 1 ]; then
+		GB_DNS_REASON=main_disabled
+	elif [ "$(uci -q get goodbonding.main.dns_split 2>/dev/null)" != 1 ]; then
+		GB_DNS_REASON=disabled
+	else
+		# Empty means that no upstream-slot rejection has been found yet.
+		GB_DNS_REASON=
+		vpn_dir="${VPN_APP_RUN_DIR:-/tmp/vpn-app-policy}"
+		if [ -e "$vpn_dir/dns-startup" ] || [ -e "$vpn_dir/current/policy.txt" ]; then
+			GB_DNS_REASON=vpn_app_policy
+		elif [ "$(uci -q get adguardhome.config.enabled 2>/dev/null)" = 1 ]; then
+			GB_DNS_REASON=adguardhome
+		elif [ "$(uci -q get 'gl-dns-v2.@dns[0].mode' 2>/dev/null)" = secure ]; then
+			GB_DNS_REASON=secure_dns
+		fi
+	fi
+
+	if [ "$GB_DNS_INSERT" = 0 ] && [ -z "$GB_DNS_REASON" ]; then
+		config_get gb_servers "$cfg" server ""
+		config_get gb_serversfile "$cfg" serversfile ""
+		config_get gb_noresolv "$cfg" noresolv 0
+		if [ -n "$gb_serversfile" ]; then
+			GB_DNS_REASON=unsupported_upstream
+		elif [ -n "$gb_servers" ]; then
+			if [ "$gb_noresolv" != 1 ]; then
+				GB_DNS_REASON=unsupported_upstream
+			else
+				usable=0
+				for server in $gb_servers; do
+					if gb_dns_loopback_server "$server"; then
+						GB_DNS_REASON=local_upstream
+						break
+					fi
+					parsed="$(gb_dns_parse_ipv4_server "$server" || true)"
+					[ -n "$parsed" ] && usable=1
+				done
+				if [ -z "$GB_DNS_REASON" ]; then
+					if [ "$usable" = 1 ]; then
+						GB_DNS_MODE=servers
+					else
+						GB_DNS_REASON=unsupported_upstream
+					fi
+				fi
+			fi
+		else
+			if [ "$gb_noresolv" = 1 ]; then
+				GB_DNS_REASON=no_upstream
+			else
+				config_get GB_DNS_RESOLVFILE "$cfg" resolvfile /tmp/resolv.conf.d/resolv.conf.auto
+				GB_DNS_MODE=resolvfile
+			fi
+		fi
+	fi
+
+	if [ -z "$GB_DNS_REASON" ] && [ -n "$GB_DNS_MODE" ]; then
+		GB_DNS_UCI_SERVERS="$gb_servers"
+		if gb_dns_write_upstreams; then
+			GB_DNS_INSERT=1
+			GB_DNS_REASON=inserted
+		else
+			GB_DNS_REASON=upstream_write_failed
+		fi
+	fi
+	[ "$GB_DNS_INSERT" = 1 ] || rm -f "$GB_DNS_RUN_DIR/upstreams"
+}
+
 dnsmasq_start()
 {
 	local cfg="$1"
@@ -1000,6 +1151,8 @@ dnsmasq_start()
 	mkdir -p "$HOSTFILE_DIR"
 	mkdir -p /var/lib/misc
 	chown dnsmasq:dnsmasq /var/run/dnsmasq
+
+	gb_dns_evaluate
 
 	echo "# auto-generated config file from /etc/config/dhcp" > "$CONFIGFILE_TMP"
 	echo "# auto-generated config file from /etc/config/dhcp" > "$HOSTFILE_TMP"
@@ -1059,7 +1212,11 @@ dnsmasq_start()
 	append_bool "$cfg" nonegcache "--no-negcache"
 	append_bool "$cfg" strictorder "--strict-order"
 	append_bool "$cfg" logqueries "--log-queries=extra"
-	append_bool "$cfg" noresolv "--no-resolv"
+	if [ "$GB_DNS_INSERT" = 1 ]; then
+		xappend "--no-resolv"
+	else
+		append_bool "$cfg" noresolv "--no-resolv"
+	fi
 	append_bool "$cfg" localise_queries "--localise-queries"
 	append_bool "$cfg" readethers "--read-ethers"
 
@@ -1112,7 +1269,11 @@ dnsmasq_start()
 	append_parm "$cfg" "domain" "--domain"
 	append_parm "$cfg" "local" "--local"
 	config_list_foreach "$cfg" "listen_address" append_listenaddress
-	config_list_foreach "$cfg" "server" append_server
+	if [ "$GB_DNS_INSERT" = 1 ]; then
+		xappend "--server=$GB_DNS_PROXY_SERVER"
+	else
+		config_list_foreach "$cfg" "server" append_server
+	fi
 	config_list_foreach "$cfg" "rev_server" append_rev_server
 
 	local address_as_local
@@ -1184,7 +1345,7 @@ dnsmasq_start()
 	if [ "$noresolv" != "1" ]; then
 		config_get resolvfile "$cfg" resolvfile /tmp/resolv.conf.d/resolv.conf.auto
 		[ -n "$resolvfile" ] && [ ! -e "$resolvfile" ] && touch "$resolvfile"
-		xappend "--resolv-file=$resolvfile"
+		[ "$GB_DNS_INSERT" = 1 ] || xappend "--resolv-file=$resolvfile"
 		[ "$resolvfile" = "/tmp/resolv.conf.d/resolv.conf.auto" ] && localuse=1
 		resolvdir="$(dirname "$resolvfile")"
 	fi
@@ -1229,11 +1390,15 @@ dnsmasq_start()
 		[ "$dnsseccheckunsigned" -eq 0 ] && xappend "--dnssec-check-unsigned=no"
 	}
 
-	config_get addmac "$cfg" addmac 0
-	[ "$addmac" != "0" ] && {
-		[ "$addmac" = "1" ] && addmac=
-		xappend "--add-mac${addmac:+="$addmac"}"
-	}
+	if [ "$GB_DNS_INSERT" = 1 ]; then
+		xappend "--add-mac"
+	else
+		config_get addmac "$cfg" addmac 0
+		[ "$addmac" != "0" ] && {
+			[ "$addmac" = "1" ] && addmac=
+			xappend "--add-mac${addmac:+="$addmac"}"
+		}
+	fi
 	append_bool "$cfg" stripmac "--strip-mac"
 	append_parm "$cfg" addsubnet "--add-subnet"
 	append_bool "$cfg" stripsubnet "--strip-subnet"
@@ -1323,6 +1488,8 @@ dnsmasq_start()
 	echo >> "$CONFIGFILE_TMP"
 	config_foreach filter_dnsmasq ipset dnsmasq_ipset_add "$cfg"
 	echo >> "$CONFIGFILE_TMP"
+
+	gb_dns_write_state
 
 	mv -f "$CONFIGFILE_TMP" "$CONFIGFILE"
 	mv -f "$HOSTFILE_TMP" "$HOSTFILE"
