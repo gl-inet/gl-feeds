@@ -1,0 +1,28 @@
+From 33b07ba7fcbe9f4970e37b48e23e55eb6eb63ca8 Mon Sep 17 00:00:00 2001
+From: huatai <hua.tai@gl-inet.com>
+Date: Fri, 18 Dec 2026 18:05:04 +0800
+Subject: [PATCH] fix(lua-ffi): free duplicate callback type descriptors
+
+Parsing a function pointer allocates a fresh cfunc even when the
+signature is already cached. After the first pointer conversion,
+free the new descriptor only if the cache returned an existing one.
+Keep the cached descriptor alive for callbacks and outer pointers.
+
+diff --git a/ffi.c b/ffi.c
+index 88e983a..485c124 100644
+--- a/ffi.c
++++ b/ffi.c
+@@ -2635,7 +2635,12 @@ static int cparse_function_arg(lua_State *L, int tok, struct ctype *ct, char **n
+         cparse_build_func_type(L, ct, fargs, fnarg, fva, &fct);
+         *ct = fct;
+
+-        while (ptr_depth-- > 0)
++        /* 首层指针命中已有函数类型时，缓存未接管本次分配的描述符。 */
++        ctype_to_ptr(L, ct);
++        if (ct->ptr->func != fct.func)
++            free(fct.func);
++
++        while (--ptr_depth > 0)
+             ctype_to_ptr(L, ct);
+
+         if (ptr_const && ct->type == CTYPE_PTR)
