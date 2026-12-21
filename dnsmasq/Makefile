@@ -62,13 +62,17 @@ $(call Package/dnsmasq/Default)
   PROVIDES:=dnsmasq
 endef
 
+# Older SDKs provide JSON support through the nftables package.
+DNSMASQ_LEGACY_NFTABLES:=$(shell grep -qsE '^[[:space:]]*config[[:space:]]+PACKAGE_NFT_WITH_JSON[[:space:]]*$$' \
+	"$(TOPDIR)/package/network/utils/nftables/Makefile" && echo y)
+
 define Package/dnsmasq-full
 $(call Package/dnsmasq/Default)
   TITLE += (with DNSSEC, DHCPv6, Auth DNS, IPset, Nftset, Conntrack, NO_ID enabled by default)
   DEPENDS+=+PACKAGE_dnsmasq_full_dnssec:libnettle \
 	+PACKAGE_dnsmasq_full_ipset:kmod-ipt-ipset \
 	+PACKAGE_dnsmasq_full_conntrack:libnetfilter-conntrack \
-	+PACKAGE_dnsmasq_full_nftset:nftables-json
+	$(if $(DNSMASQ_LEGACY_NFTABLES),,+PACKAGE_dnsmasq_full_nftset:nftables-json)
   VARIANT:=full
   PROVIDES:=dnsmasq
 endef
