@@ -1,0 +1,11 @@
+--- a/src/edns0.c
++++ b/src/edns0.c
+@@ -321,7 +321,7 @@
+   int maclen = 0, replace = 0;
+   unsigned char mac[DHCP_CHADDR_MAX];
+     
+-  if (option_bool(OPT_ADD_MAC) && (maclen = find_mac(l3, mac, 1, now)) != 0)
++  if (option_bool(OPT_ADD_MAC) && (maclen = find_mac(l3, mac, 0, now)) != 0)
+     {
+       *cacheablep = 0;
+       if (option_bool(OPT_STRIP_MAC))
