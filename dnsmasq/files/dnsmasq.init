@@ -1024,7 +1024,9 @@ gb_dns_write_upstreams() {
 		else
 			for server in $GB_DNS_UCI_SERVERS; do
 				parsed="$(gb_dns_parse_ipv4_server "$server" || true)"
-				[ -n "$parsed" ] && echo "SERVER $parsed"
+				if [ -n "$parsed" ]; then
+					echo "SERVER $parsed"
+				fi
 			done
 		fi
 	} >"$tmp" || {
