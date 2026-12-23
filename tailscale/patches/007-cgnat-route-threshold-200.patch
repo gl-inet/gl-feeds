@@ -1,11 +1,11 @@
---- a/ipn/ipnlocal/local.go
-+++ b/ipn/ipnlocal/local.go
-@@ -5393,7 +5393,7 @@
- //
- // b.mu must be held.
- func (b *LocalBackend) routerConfigLocked(cfg *wgcfg.Config, prefs ipn.PrefsView, oneCGNATRoute bool) *router.Config {
--	singleRouteThreshold := 10_000
-+	singleRouteThreshold := 200
- 	if oneCGNATRoute {
- 		singleRouteThreshold = 1
- 	}
+--- a/net/routemanager/routemanager.go
++++ b/net/routemanager/routemanager.go
+@@ -145,7 +145,7 @@
+ // cgnatThreshold is the number of distinct CGNAT self-address routes
+ // above which the OS route set collapses them into the single CGNAT
+ // /10, even without TailnetConfig.OneCGNAT.
+-const cgnatThreshold = 10_000
++const cgnatThreshold = 200
+ 
+ // contribKind is a bit vector that describes how a peer contributes a
+ // prefix: as one of its own addresses, as an advertised route, or

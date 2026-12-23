@@ -12,24 +12,23 @@
 # 保留 lazywg（勿 ts_omit_lazywg）：大 tailnet 时仅把近期活跃 peer 装入 wireguard-go，显著降 RSS。
 # patches/006：Status() MaxPeers=100（exit node 白名单豁免）；CLI status --json 再精简；
 #   prefs 对 tailscale up --exit-node=IP 在 peer 被裁剪时仍允许合法 Tailscale IP；勿改 localapi。
-# patches/007：CGNAT /32 路由超过 200 条时合并为 100.64.0.0/10（默认 10000），减少 table 52 条目。
+# patches/007：CGNAT /32 路由超过 200 条时合并为 100.64.0.0/10（routemanager.cgnatThreshold，默认 10000）。
 # 勿 ts_omit_health：裁掉后 GetInPollNetMap() 恒为 false，tailscale status 永远显示 offline。
 # 勿 ts_omit_dns / ts_omit_netstack：gl-sdk4 用 --accept-dns=false + dnsmasq
 #   server=/ts.net/100.100.100.100；MagicDNS 应答依赖 HasDNS + netstack 拦截 TUN 上的
 #   100.100.100.100:53（userspaceEngine 在 Linux 上不会处理 quad-100 DNS）。
-# patches/008：启用 netstack 且保留 ts_omit_clientmetrics 时，补 NewCounterFunc stub。
 # 参考：https://tailscale.com/docs/how-to/set-up-small-tailscale
 #
 
 include $(TOPDIR)/rules.mk
 
 PKG_NAME:=tailscale
-PKG_VERSION:=1.92.5
+PKG_VERSION:=1.104.7
 PKG_RELEASE:=1
 
 PKG_SOURCE:=$(PKG_NAME)-$(PKG_VERSION).tar.gz
 PKG_SOURCE_URL:=https://codeload.github.com/tailscale/tailscale/tar.gz/v$(PKG_VERSION)?
-PKG_HASH:=1e34d636521ebdb4c77fc80b8b5baa33dd414f727fd11b3f98068f560dae3151
+PKG_HASH:=fa1c922b33d0f6db6b073800d7a62fa84081323d247b21547c63a98ed7ecac14
 
 PKG_MAINTAINER:=Zephyr Lykos <self@mochaa.ws>, \
 		Sandro Jäckel <sandro.jaeckel@gmail.com>
@@ -58,6 +57,9 @@ GO_PKG_TAGS:=ts_include_cli,$(GO_TS_ROUTER_OMIT)
 
 include $(INCLUDE_DIR)/package.mk
 include ../../gl_feed_common/golang/golang-package.mk
+
+# v1.104.7 的 go.mod 要求 Go >= 1.27.4；当前宿主 golang 为 1.25.7，允许自动拉取匹配工具链
+GO_PKG_BUILD_VARS:=$(filter-out GOTOOLCHAIN=%,$(GO_PKG_BUILD_VARS)) GOTOOLCHAIN=auto
 
 define Package/tailscale
   SECTION:=net
