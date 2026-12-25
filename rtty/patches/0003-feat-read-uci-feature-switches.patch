@@ -1,0 +1,131 @@
+Subject: [PATCH] feat: control terminal and HTTP proxy through UCI
+
+Read rtty.general.ssh_en and web_en once at startup. Only the value 1
+enables a feature. Exit successfully before connecting when both are
+disabled, and discard messages for disabled features.
+
+---
+ src/CMakeLists.txt |  2 +-
+ src/main.c         | 41 +++++++++++++++++++++++++++++++++++++++++
+ src/rtty.c         |  8 ++++++++
+ src/rtty.h         |  2 ++
+ 4 files changed, 52 insertions(+), 1 deletion(-)
+
+diff --git a/src/CMakeLists.txt b/src/CMakeLists.txt
+index fa77757..365a89e 100644
+--- a/src/CMakeLists.txt
++++ b/src/CMakeLists.txt
+@@ -26,7 +26,7 @@ target_include_directories(rtty PRIVATE
+     ${LIBEV_INCLUDE_DIR}
+     ${LIBINIH_INCLUDE_DIRS}
+ )
+-target_link_libraries(rtty PRIVATE ${LIBEV_LIBRARY} ${LIBINIH_LIBRARIES} util crypt m)
++target_link_libraries(rtty PRIVATE ${LIBEV_LIBRARY} ${LIBINIH_LIBRARIES} util crypt m uci)
+ 
+ add_subdirectory(ssl)
+ 
+diff --git a/src/main.c b/src/main.c
+index c128ad1..a70f50c 100644
+--- a/src/main.c
++++ b/src/main.c
+@@ -29,6 +29,7 @@
+ #include <time.h>
+ #include <glob.h>
+ #include <ini.h>
++#include <uci.h>
+ 
+ #include "log/log.h"
+ #include "utils.h"
+@@ -480,6 +481,40 @@ static void usage(const char *prog)
+     exit(1);
+ }
+ 
++static void load_feature_switches(struct rtty *rtty)
++{
++    struct uci_context *ctx;
++    struct uci_package *pkg = NULL;
++    struct uci_section *section;
++    const char *value;
++
++    rtty->ssh_en = false;
++    rtty->web_en = false;
++
++    ctx = uci_alloc_context();
++    if (!ctx) {
++        log_err("Cannot allocate UCI context; features disabled\n");
++        return;
++    }
++
++    if (uci_load(ctx, "rtty", &pkg) != UCI_OK) {
++        log_warn("Cannot load UCI rtty config; features disabled\n");
++        goto out;
++    }
++
++    section = uci_lookup_section(ctx, pkg, "general");
++    if (!section || strcmp(section->type, "rtty"))
++        goto out;
++
++    value = uci_lookup_option_string(ctx, section, "ssh_en");
++    rtty->ssh_en = value && !strcmp(value, "1");
++    value = uci_lookup_option_string(ctx, section, "web_en");
++    rtty->web_en = value && !strcmp(value, "1");
++
++out:
++    uci_free_context(ctx);
++}
++
+ int main(int argc, char **argv)
+ {
+ #ifdef SSL_SUPPORT
+@@ -650,6 +685,12 @@ int main(int argc, char **argv)
+         }
+     }
+ 
++    load_feature_switches(&rtty);
++    if (!rtty.ssh_en && !rtty.web_en) {
++        log_info("Terminal and HTTP proxy disabled; exiting\n");
++        goto clean;
++    }
++
+     signal(SIGPIPE, SIG_IGN);
+ 
+     rtty.ssl_on = true;
+diff --git a/src/rtty.c b/src/rtty.c
+index 0899b83..39cb9fb 100644
+--- a/src/rtty.c
++++ b/src/rtty.c
+@@ -507,6 +507,10 @@ static int parse_msg(struct rtty *rtty)
+         case MSG_TYPE_WINSIZE:
+         case MSG_TYPE_FILE:
+         case MSG_TYPE_ACK:
++            if (!rtty->ssh_en) {
++                buffer_pull(rb, NULL, msglen);
++                break;
++            }
+             rtty->user_active = ev_now(rtty->loop);
+             parse_tty_msg(rtty, msgtype, msglen);
+             break;
+@@ -521,6 +525,10 @@ static int parse_msg(struct rtty *rtty)
+             break;
+ 
+         case MSG_TYPE_HTTP:
++            if (!rtty->web_en) {
++                buffer_pull(rb, NULL, msglen);
++                break;
++            }
+             rtty->user_active = ev_now(rtty->loop);
+             http_request(rtty, msglen);
+             break;
+diff --git a/src/rtty.h b/src/rtty.h
+index 1f78ace..352ef7d 100644
+--- a/src/rtty.h
++++ b/src/rtty.h
+@@ -114,6 +114,8 @@ struct rtty {
+     bool wait_heartbeat;
+     bool registered;
+     bool reconnect;
++    bool ssh_en;
++    bool web_en;
+ #ifdef SSL_SUPPORT
+     struct ssl_context *ssl_ctx;
+     bool insecure;
