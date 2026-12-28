@@ -60,6 +60,8 @@ endef
 
 # Make binary smaller
 TARGET_CFLAGS += -Wl,-z,noexecstack
+# Prefer the header corresponding to the linked system libminiupnpc.
+TARGET_CFLAGS += -isystem $(STAGING_DIR)/usr/include
 TARGET_LDFLAGS += -Wl,--as-needed -Wl,-z,noexecstack
 
 define Package/zerotier/conffiles
