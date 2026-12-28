@@ -1,0 +1,122 @@
+Subject: [PATCH] linuxfw: defer iptables egress to OpenWrt forwarding policy
+
+Return outgoing Tailscale traffic to the parent FORWARD chain instead of
+accepting it before OpenWrt zone checks. Keep stateful filtering before
+the final RETURN for both IP families. The native nftables backend is
+unchanged.
+
+--- a/util/linuxfw/iptables_runner.go
++++ b/util/linuxfw/iptables_runner.go
+@@ -255,7 +255,8 @@
+ 	if err := i.ipt4.Append("filter", "ts-forward", args...); err != nil {
+ 		return fmt.Errorf("adding %v in v4/filter/ts-forward: %w", args, err)
+ 	}
+-	args = []string{"-o", tunname, "-j", "ACCEPT"}
++	// Let OpenWrt apply its forwarding policy to traffic leaving via Tailscale.
++	args = []string{"-o", tunname, "-j", "RETURN"}
+ 	if err := i.ipt4.Append("filter", "ts-forward", args...); err != nil {
+ 		return fmt.Errorf("adding %v in v4/filter/ts-forward: %w", args, err)
+ 	}
+@@ -368,7 +369,8 @@
+ 	}
+ 	// TODO: drop forwarded traffic to tailscale0 from tailscale's ULA
+ 	// (see corresponding IPv4 CGNAT rule).
+-	args = []string{"-o", tunname, "-j", "ACCEPT"}
++	// Let OpenWrt apply its forwarding policy to traffic leaving via Tailscale.
++	args = []string{"-o", tunname, "-j", "RETURN"}
+ 	if err := i.ipt6.Append("filter", "ts-forward", args...); err != nil {
+ 		return fmt.Errorf("adding %v in v6/filter/ts-forward: %w", args, err)
+ 	}
+@@ -502,16 +504,16 @@
+ 	// INVALID packets as well.
+ 	args := statefulRuleArgs(tunname)
+ 	for _, ipt := range i.getTables() {
+-		// First, find the final "accept" rule.
++		// Find the final RETURN so stateful filtering runs before OpenWrt policy.
+ 		rules, err := ipt.List("filter", "ts-forward")
+ 		if err != nil {
+ 			return fmt.Errorf("listing rules in filter/ts-forward: %w", err)
+ 		}
+-		want := fmt.Sprintf("-A %s -o %s -j ACCEPT", "ts-forward", tunname)
++		want := fmt.Sprintf("-A %s -o %s -j RETURN", "ts-forward", tunname)
+ 
+ 		pos := slices.Index(rules, want)
+ 		if pos < 0 {
+-			return fmt.Errorf("couldn't find final ACCEPT rule in filter/ts-forward")
++			return fmt.Errorf("couldn't find final RETURN rule in filter/ts-forward")
+ 		}
+ 
+ 		if err := ipt.Insert("filter", "ts-forward", pos, args...); err != nil {
+--- a/util/linuxfw/iptables_runner_test.go
++++ b/util/linuxfw/iptables_runner_test.go
+@@ -133,7 +133,7 @@
+ 		{"filter", "ts-input", []string{"-i", tunname, "-j", "ACCEPT"}},
+ 		{"filter", "ts-forward", []string{"-i", tunname, "-j", "MARK", "--set-mark", tsconst.LinuxSubnetRouteMark + "/" + tsconst.LinuxFwmarkMask}},
+ 		{"filter", "ts-forward", []string{"-m", "mark", "--mark", tsconst.LinuxSubnetRouteMark + "/" + tsconst.LinuxFwmarkMask, "-j", "ACCEPT"}},
+-		{"filter", "ts-forward", []string{"-o", tunname, "-j", "ACCEPT"}},
++		{"filter", "ts-forward", []string{"-o", tunname, "-j", "RETURN"}},
+ 	}
+ 
+ 	// check that the rules were created for ipt4
+@@ -590,3 +590,61 @@
+ 		t.Error("loopback rule still present after DelLoopbackRule")
+ 	}
+ }
++
++// Match iptables -S output, including the chain declaration used for indexing.
++type iptablesWithListHeader struct {
++	iptablesInterface
++}
++
++func (i iptablesWithListHeader) List(table, chain string) ([]string, error) {
++	rules, err := i.iptablesInterface.List(table, chain)
++	if err != nil {
++		return nil, err
++	}
++	out := []string{"-N " + chain}
++	for _, rule := range rules {
++		out = append(out, "-A "+chain+" "+rule)
++	}
++	return out, nil
++}
++
++func TestStatefulRuleBeforeReturn(t *testing.T) {
++	iptr := newFakeIPTablesRunner()
++	iptr.ipt4 = iptablesWithListHeader{iptr.ipt4}
++	iptr.ipt6 = iptablesWithListHeader{iptr.ipt6}
++	if err := iptr.AddChains(); err != nil {
++		t.Fatal(err)
++	}
++	for range 2 {
++		if err := iptr.AddBase("tun0"); err != nil {
++			t.Fatal(err)
++		}
++		if err := iptr.AddStatefulRule("tun0"); err != nil {
++			t.Fatal(err)
++		}
++		for _, proto := range []iptablesInterface{iptr.ipt4, iptr.ipt6} {
++			rules, err := proto.List("filter", "ts-forward")
++			if err != nil {
++				t.Fatal(err)
++			}
++			want := "-A ts-forward -o tun0 -m conntrack ! --ctstate ESTABLISHED,RELATED -j DROP\n-A ts-forward -o tun0 -j RETURN"
++			if len(rules) < 2 || strings.Join(rules[len(rules)-2:], "\n") != want {
++				t.Fatalf("stateful filter must immediately precede RETURN: %v", rules)
++			}
++		}
++		if err := iptr.DelStatefulRule("tun0"); err != nil {
++			t.Fatal(err)
++		}
++		for _, proto := range []iptablesInterface{iptr.ipt4, iptr.ipt6} {
++			if exists, err := proto.Exists("filter", "ts-forward", statefulRuleArgs("tun0")...); err != nil || exists {
++				t.Fatalf("stateful rule remains after removal: exists=%v, err=%v", exists, err)
++			}
++			if exists, err := proto.Exists("filter", "ts-forward", "-o", "tun0", "-j", "RETURN"); err != nil || !exists {
++				t.Fatalf("RETURN must remain after removal: exists=%v, err=%v", exists, err)
++			}
++		}
++		if err := iptr.DelBase(); err != nil {
++			t.Fatal(err)
++		}
++	}
++}
