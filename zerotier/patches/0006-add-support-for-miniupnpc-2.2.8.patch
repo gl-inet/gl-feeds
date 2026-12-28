@@ -1,0 +1,27 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: GL.iNet <noreply@gl-inet.com>
+Subject: [PATCH] add support for system miniupnpc 2.2.8 (API >= 18)
+
+Guard the legacy 5-argument UPNP_GetValidIGD call and use the 7-argument
+signature when building against system miniupnpc >= 2.2.8.
+
+---
+ osdep/PortMapper.cpp | 4 ++++
+ 1 file changed, 4 insertions(+)
+
+diff --git a/osdep/PortMapper.cpp b/osdep/PortMapper.cpp
+index 1111111..2222222 100644
+--- a/osdep/PortMapper.cpp
++++ b/osdep/PortMapper.cpp
+@@ -222,7 +222,11 @@
+ 					OSUtils::ztsnprintf(inport, sizeof(inport), "%d", localPort);
+ 
+ 					int foundValidIGD = 0;
++#if MINIUPNPC_API_VERSION < 18
+ 					if ((foundValidIGD = UPNP_GetValidIGD(devlist, &urls, &data, lanaddr, sizeof(lanaddr))) && (lanaddr[0])) {
++#else
++					if ((foundValidIGD = UPNP_GetValidIGD(devlist, &urls, &data, lanaddr, sizeof(lanaddr), nullptr, 0)) && (lanaddr[0])) {
++#endif
+ #ifdef ZT_PORTMAPPER_TRACE
+ 						PM_TRACE("PortMapper: UPnP: my LAN IP address: %s" ZT_EOL_S, lanaddr);
+ #endif
