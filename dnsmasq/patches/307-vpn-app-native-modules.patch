@@ -1,4 +1,35 @@
---- a/src/app-domain-core.c
+From 160be73be9bd3a1c85239834197af1abb4d900ee Mon Sep 17 00:00:00 2001
+From: Codex <codex@local>
+Date: Tue, 29 Dec 2026 01:12:36 +0800
+Subject: [PATCH 10/11] 307-vpn-app-native-modules
+
+---
+ src/app-domain-core.c       | 198 ++++++++++++++++++
+ src/app-rulepack-internal.h |  79 +++++++
+ src/app-rulepack.c          | 400 ++++++++++++++++++++++++++++++++++++
+ src/app-rulepack.h          |  43 ++++
+ src/dns-native-policy.c     | 143 +++++++++++++
+ src/dns-native-policy.h     |  38 ++++
+ src/dns-policy-sets.c       |  95 +++++++++
+ src/domain_index.h          |  72 +++++++
+ src/ordered-policy.c        | 209 +++++++++++++++++++
+ src/ordered-policy.h        |  20 ++
+ 10 files changed, 1297 insertions(+)
+ create mode 100644 src/app-domain-core.c
+ create mode 100644 src/app-rulepack-internal.h
+ create mode 100644 src/app-rulepack.c
+ create mode 100644 src/app-rulepack.h
+ create mode 100644 src/dns-native-policy.c
+ create mode 100644 src/dns-native-policy.h
+ create mode 100644 src/dns-policy-sets.c
+ create mode 100644 src/domain_index.h
+ create mode 100644 src/ordered-policy.c
+ create mode 100644 src/ordered-policy.h
+
+diff --git a/src/app-domain-core.c b/src/app-domain-core.c
+new file mode 100644
+index 0000000..47d3d33
+--- /dev/null
 +++ b/src/app-domain-core.c
 @@ -0,0 +1,198 @@
 +/* Pure matcher extracted from the old application patch.
@@ -199,7 +230,10 @@
 +  return !app_bitmap_empty(result);
 +}
 +
---- a/src/app-rulepack-internal.h
+diff --git a/src/app-rulepack-internal.h b/src/app-rulepack-internal.h
+new file mode 100644
+index 0000000..ebe3dfb
+--- /dev/null
 +++ b/src/app-rulepack-internal.h
 @@ -0,0 +1,79 @@
 +#ifndef APP_RULEPACK_INTERNAL_H
@@ -281,7 +315,10 @@
 +}
 +
 +#endif
---- a/src/app-rulepack.c
+diff --git a/src/app-rulepack.c b/src/app-rulepack.c
+new file mode 100644
+index 0000000..bd499ab
+--- /dev/null
 +++ b/src/app-rulepack.c
 @@ -0,0 +1,400 @@
 +#include "app-rulepack-internal.h"
@@ -684,7 +721,10 @@
 +{
 +  return pack ? pack->app_count : 0;
 +}
---- a/src/app-rulepack.h
+diff --git a/src/app-rulepack.h b/src/app-rulepack.h
+new file mode 100644
+index 0000000..c264fa2
+--- /dev/null
 +++ b/src/app-rulepack.h
 @@ -0,0 +1,43 @@
 +#ifndef APP_RULEPACK_H
@@ -730,7 +770,10 @@
 +                              const char *domain, struct app_bitmap *result);
 +
 +#endif
---- a/src/dns-native-policy.c
+diff --git a/src/dns-native-policy.c b/src/dns-native-policy.c
+new file mode 100644
+index 0000000..b6f7a8f
+--- /dev/null
 +++ b/src/dns-native-policy.c
 @@ -0,0 +1,143 @@
 +#include "dnsmasq.h"
@@ -876,7 +919,10 @@
 +  if (clock_gettime(CLOCK_MONOTONIC, &t) != 0) return 0;
 +  return (uint64_t)t.tv_sec * 1000 + t.tv_nsec / 1000000;
 +}
---- a/src/dns-native-policy.h
+diff --git a/src/dns-native-policy.h b/src/dns-native-policy.h
+new file mode 100644
+index 0000000..ac428fd
+--- /dev/null
 +++ b/src/dns-native-policy.h
 @@ -0,0 +1,38 @@
 +#ifndef DNS_NATIVE_POLICY_H
@@ -917,7 +963,10 @@
 +#endif
 +
 +#endif
---- a/src/dns-policy-sets.c
+diff --git a/src/dns-policy-sets.c b/src/dns-policy-sets.c
+new file mode 100644
+index 0000000..79fb174
+--- /dev/null
 +++ b/src/dns-policy-sets.c
 @@ -0,0 +1,95 @@
 +/* Dynamic answers use permanent kernel entries, as ordinary domain routing.
@@ -1015,7 +1064,10 @@
 +  return read_write(fd, &status, 1, RW_WRITE);
 +}
 +
---- a/src/domain_index.h
+diff --git a/src/domain_index.h b/src/domain_index.h
+new file mode 100644
+index 0000000..eaa8e52
+--- /dev/null
 +++ b/src/domain_index.h
 @@ -0,0 +1,72 @@
 +#ifndef DNS_MARK_DOMAIN_INDEX_H
@@ -1090,7 +1142,10 @@
 +    }
 +}
 +#endif
---- a/src/ordered-policy.c
+diff --git a/src/ordered-policy.c b/src/ordered-policy.c
+new file mode 100644
+index 0000000..0c1f466
+--- /dev/null
 +++ b/src/ordered-policy.c
 @@ -0,0 +1,209 @@
 +/* Consume VPN's already resolved, ordered rules; no UCI or runtime compiler. */
@@ -1302,7 +1357,10 @@
 +  return 0;
 +}
 +
---- a/src/ordered-policy.h
+diff --git a/src/ordered-policy.h b/src/ordered-policy.h
+new file mode 100644
+index 0000000..bbae348
+--- /dev/null
 +++ b/src/ordered-policy.h
 @@ -0,0 +1,20 @@
 +#ifndef ORDERED_POLICY_H
@@ -1325,3 +1383,6 @@
 +                          const char *const *names, size_t count, struct policy_result *);
 +int ordered_policy_has_app(const struct ordered_policy *, uint32_t);
 +#endif
+-- 
+2.34.1
+

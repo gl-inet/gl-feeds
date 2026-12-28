@@ -1,6 +1,26 @@
+From cec44bfbc9567116f31bade76a7184e9bf0cd31e Mon Sep 17 00:00:00 2001
+From: Codex <codex@local>
+Date: Tue, 29 Dec 2026 01:21:28 +0800
+Subject: [PATCH 11/11] 308-vpn-app-native-hooks
+
+---
+ Makefile        |   2 +-
+ src/cache.c     |   2 +
+ src/conntrack.c |  29 +++++---
+ src/dnsmasq.c   |  11 +--
+ src/dnsmasq.h   |   9 ++-
+ src/forward.c   | 188 ++++++++++++++++++++++++++++++++++++++++--------
+ src/ipset.c     |  63 +++++++++++++++-
+ src/nftset.c    |  40 +++++++++++
+ src/rfc1035.c   |  10 ++-
+ src/ubus.c      |  13 ++++
+ 10 files changed, 316 insertions(+), 51 deletions(-)
+
+diff --git a/Makefile b/Makefile
+index 70309e7..c6273da 100644
 --- a/Makefile
 +++ b/Makefile
-@@ -75,7 +75,7 @@
+@@ -75,7 +75,7 @@ sum?=$(shell echo $(CC) -DDNSMASQ_COMPILE_FLAGS="$(CFLAGS)" -DDNSMASQ_COMPILE_OP
  sum!=echo $(CC) -DDNSMASQ_COMPILE_FLAGS="$(CFLAGS)" -DDNSMASQ_COMPILE_OPTS $(COPTS) -E $(top)/$(SRC)/dnsmasq.h | ( md5sum 2>/dev/null || md5 ) | cut -f 1 -d ' '
  copts_conf = .copts_$(sum)
  
@@ -9,9 +29,11 @@
         dnsmasq.o dhcp.o lease.o rfc2131.o netlink.o dbus.o bpf.o \
         helper.o tftp.o log.o conntrack.o dhcp6.o rfc3315.o \
         dhcp-common.o outpacket.o radv.o slaac.o auth.o ipset.o pattern.o \
+diff --git a/src/cache.c b/src/cache.c
+index e51f289..28d8149 100644
 --- a/src/cache.c
 +++ b/src/cache.c
-@@ -892,6 +892,8 @@
+@@ -956,6 +956,8 @@ int cache_recv_insert(time_t now, int fd)
    
    switch (op)
      {
@@ -20,9 +42,11 @@
      case PIPE_OP_INSERT:
        {
  	/* A marshalled set if cache entries arrives on fd, read, unmarshall and insert into cache of master process. */
+diff --git a/src/conntrack.c b/src/conntrack.c
+index 0c6d51a..6530295 100644
 --- a/src/conntrack.c
 +++ b/src/conntrack.c
-@@ -24,7 +24,7 @@
+@@ -24,7 +24,7 @@ static int gotit = 0; /* yuck */
  
  static int callback(enum nf_conntrack_msg_type type, struct nf_conntrack *ct, void *data);
  
@@ -31,7 +55,7 @@
  {
    struct nf_conntrack *ct;
    struct nfct_handle *h;
-@@ -33,22 +33,23 @@
+@@ -33,22 +33,23 @@ int get_incoming_mark(union mysockaddr *peer_addr, union all_addr *local_addr, i
    
    if ((ct = nfct_new())) 
      {
@@ -62,7 +86,7 @@
  	}
        
        
-@@ -72,6 +73,18 @@
+@@ -72,6 +73,18 @@ int get_incoming_mark(union mysockaddr *peer_addr, union all_addr *local_addr, i
    return gotit;
  }
  
@@ -81,9 +105,11 @@
  static int callback(enum nf_conntrack_msg_type type, struct nf_conntrack *ct, void *data)
  {
    unsigned int *ret = (unsigned int *)data;
+diff --git a/src/dnsmasq.c b/src/dnsmasq.c
+index 0e22668..72420f3 100644
 --- a/src/dnsmasq.c
 +++ b/src/dnsmasq.c
-@@ -60,7 +60,7 @@
+@@ -60,7 +60,7 @@ int main (int argc, char **argv)
  #if defined(HAVE_LINUX_NETWORK)
    cap_user_header_t hdr = NULL;
    cap_user_data_t data = NULL;
@@ -92,7 +118,7 @@
    int need_cap_net_raw = 0;
    int need_cap_net_bind_service = 0;
    int have_cap_chown = 0;
-@@ -113,6 +113,7 @@
+@@ -113,6 +113,7 @@ int main (int argc, char **argv)
    rand_init(); /* Must precede read_opts() */
    
    read_opts(argc, argv, compile_opts);
@@ -100,7 +126,7 @@
   
    if (daemon->edns_pktsz < PACKETSZ)
      daemon->edns_pktsz = PACKETSZ;
-@@ -346,7 +347,7 @@
+@@ -341,7 +342,7 @@ int main (int argc, char **argv)
  #endif
  
  #ifdef HAVE_IPSET
@@ -109,14 +135,16 @@
      {
        ipset_init();
  #  ifdef HAVE_LINUX_NETWORK
-@@ -360,5 +361,5 @@
+@@ -351,7 +352,7 @@ int main (int argc, char **argv)
+ #endif
+ 
  #ifdef HAVE_NFTSET
 -  if (daemon->nftsets)
 +  if (daemon->nftsets || dns_policy_nftset())
      {
        nftset_init();
  #  ifdef HAVE_LINUX_NETWORK
-@@ -2043,7 +2044,7 @@
+@@ -2118,7 +2119,7 @@ static void do_tcp_connection(struct listener *listener, time_t now, int slot)
        
        edns0_needs_mac(&tcp_addr, now);
  
@@ -125,7 +153,7 @@
  	goto closeconandreturn; /* pipe failed */
  
        if ((p = fork()) == -1)
-@@ -2244,7 +2245,7 @@
+@@ -2307,7 +2308,7 @@ int swap_to_tcp(struct frec *forward, time_t now, int status, struct dns_header
  	}
      }
    
@@ -134,9 +162,11 @@
    
    /* close upstream connections. */
    for (s = daemon->servers; s; s = s->next)
+diff --git a/src/dnsmasq.h b/src/dnsmasq.h
+index 9c0db2e..6a1a7d7 100644
 --- a/src/dnsmasq.h
 +++ b/src/dnsmasq.h
-@@ -791,7 +791,11 @@
+@@ -799,7 +799,11 @@ struct dyndir {
  #define FREC_GONE_TO_TCP      256
  #define FREC_ANSWER           512
  
@@ -148,7 +178,7 @@
    struct frec_src {
      union mysockaddr source;
      union all_addr dest;
-@@ -1424,7 +1428,7 @@
+@@ -1436,7 +1440,7 @@ unsigned int extract_request(struct dns_header *header, size_t qlen, char *name,
  void setup_reply(struct dns_header *header, unsigned int flags, int ede);
  int extract_addresses(struct dns_header *header, size_t qlen, char *name,
  		      time_t now, struct ipsets *ipsets, struct ipsets *nftsets,
@@ -157,16 +187,16 @@
  #if defined(HAVE_CONNTRACK) && defined(HAVE_UBUS)
  void report_addresses(struct dns_header *header, size_t len, u32 mark);
  #endif
-@@ -1555,7 +1559,7 @@
+@@ -1580,7 +1584,7 @@ void return_reply(time_t now, struct frec *forward, struct dns_header *header, s
  void pop_and_retry_query(struct frec *forward, int status, time_t now);
  int tcp_from_udp(time_t now, int status, struct dns_header *header, ssize_t *n, 
  		 int class, char *name, struct server *server, 
 -		 int *keycount, int *validatecount);
 +		 int *keycount, int *validatecount, struct frec *forward);
  #endif
- unsigned char *tcp_request(int confd, time_t now,
- 			   union mysockaddr *local_addr, struct in_addr netmask, int auth_dns);
-@@ -1749,6 +1753,7 @@
+ void tcp_request(int confd, time_t now, struct iovec *bigbuff,
+ 		 union mysockaddr *local_addr, struct in_addr netmask, int auth_dns);
+@@ -1774,6 +1778,7 @@ static inline int ubus_dns_notify_has_subscribers(void)
  /* ipset.c */
  #ifdef HAVE_IPSET
  void ipset_init(void);
@@ -174,9 +204,11 @@
  int add_to_ipset(const char *setname, const union all_addr *ipaddr, int flags, int remove);
  #endif
  
+diff --git a/src/forward.c b/src/forward.c
+index 4d074e3..aa479ae 100644
 --- a/src/forward.c
 +++ b/src/forward.c
-@@ -21,7 +21,7 @@
+@@ -21,7 +21,7 @@ static struct frec *lookup_frec(time_t now, char *target, int class, int rrtype,
  #ifdef HAVE_DNSSEC
  static int tcp_key_recurse(time_t now, int status, struct dns_header *header, size_t n, 
  			   int class, char *name, char *keyname, struct server *server, 
@@ -185,7 +217,7 @@
  #endif
  static unsigned short get_id(void);
  static void free_frec(struct frec *f);
-@@ -142,6 +142,7 @@
+@@ -142,6 +142,7 @@ static void server_send(struct server *server, int fd,
  			   sa_len(&server->addr))));
  }
  
@@ -193,7 +225,7 @@
  static int domain_no_rebind(char *domain)
  {
    struct rebind_domain *rbd;
-@@ -166,7 +167,7 @@
+@@ -166,7 +167,7 @@ static int domain_no_rebind(char *domain)
  static void forward_query(int udpfd, union mysockaddr *udpaddr,
  			  union all_addr *dst_addr, unsigned int dst_iface,
  			  struct dns_header *header, size_t plen,  size_t replylimit, time_t now, 
@@ -202,7 +234,7 @@
  {
    unsigned int flags = 0;
    int is_dnssec = forward && (forward->flags & (FREC_DNSKEY_QUERY | FREC_DS_QUERY));
-@@ -192,7 +193,7 @@
+@@ -192,7 +193,7 @@ static void forward_query(int udpfd, union mysockaddr *udpaddr,
        old_reply = 1;
        fwd_flags = forward->flags;
      }
@@ -211,7 +243,7 @@
  					     FREC_CHECKING_DISABLED | FREC_AD_QUESTION | FREC_DO_QUESTION |
  					     FREC_HAS_PHEADER | FREC_DNSKEY_QUERY | FREC_DS_QUERY | FREC_NO_CACHE)))
      {
-@@ -371,6 +372,10 @@
+@@ -371,6 +372,10 @@ static void forward_query(int udpfd, union mysockaddr *udpaddr,
        /* table full - flags == 0, return REFUSED */
  
        forward->flags = fwd_flags;
@@ -222,7 +254,7 @@
  
  #ifdef HAVE_DNSSEC
        if (option_bool(OPT_DNSSEC_VALID))
-@@ -535,6 +540,17 @@
+@@ -535,6 +540,17 @@ static void forward_query(int udpfd, union mysockaddr *udpaddr,
  #endif
  	  if (daemon->outgoing_mark)
  	    setsockopt(fd, SOL_SOCKET, SO_MARK, &daemon->outgoing_mark, sizeof(unsigned int));
@@ -240,7 +272,7 @@
  	  if (retry_send(sendto(fd, (char *)header, plen, 0,
  				&srv->addr.sa,
  				sa_len(&srv->addr))))
-@@ -660,7 +676,7 @@
+@@ -660,7 +676,7 @@ int fast_retry(time_t now)
  		daemon->log_display_id = f->frec_src.log_id;
  		daemon->log_source_addr = NULL;
  		
@@ -249,16 +281,16 @@
  		
  		to_run = f->forward_delay = 2 * f->forward_delay;
  	      }
-@@ -697,7 +713,7 @@
+@@ -697,7 +713,7 @@ static struct ipsets *domain_find_sets(struct ipsets *setlist, const char *domai
  
  static size_t process_reply(struct dns_header *header, time_t now, struct server *server, size_t n, int check_rebind, 
  			    int no_cache, int cache_secure, int bogusanswer, int ad_reqd, int do_bit, int added_pheader, 
--			    union mysockaddr *query_source, unsigned char *limit, int ede)
-+			    union mysockaddr *query_source, unsigned char *limit, int ede, const struct dns_policy_context *policy)
+-			    union mysockaddr *query_source, size_t outlen, int ede)
++			    union mysockaddr *query_source, size_t outlen, int ede, const struct dns_policy_context *policy)
  {
    unsigned char *pheader, *sizep;
    struct ipsets *ipsets = NULL, *nftsets = NULL;
-@@ -823,7 +839,12 @@
+@@ -823,7 +839,12 @@ static size_t process_reply(struct dns_header *header, time_t now, struct server
  	}
        else
  	{
@@ -272,25 +304,22 @@
  
  	  if (rc != 0)
  	    {
-@@ -839,9 +860,9 @@
+@@ -839,9 +860,9 @@ static size_t process_reply(struct dns_header *header, time_t now, struct server
  	      ede = EDE_BLOCKED;
  	    }
  
 -	  if (rc == 2)
--	    {
--	      /* extract_addresses() found a malformed answer. */
 +	  if (rc >= 2)
-+	    {
+ 	    {
+-	      /* extract_addresses() found a malformed answer. */
 +	      /* Malformed answer or application set write failed. */
  	      SET_RCODE(header, SERVFAIL);
  	      ede = EDE_OTHER;
  	    }
-@@ -888,6 +909,38 @@
-     server->nxdomain_replies++;
- 
+@@ -890,6 +911,38 @@ static size_t process_reply(struct dns_header *header, time_t now, struct server
    return n;
-+}
-+
+ }
+ 
 +/* Reuse CNAME exit selection for UDP and completed DNSSEC TCP answers. */
 +static int policy_retry(struct frec *forward, struct dns_header *header, ssize_t n, time_t now)
 +{
@@ -321,10 +350,12 @@
 +        }
 +    }
 +  return 0;
- }
- 
++}
++
  #ifdef HAVE_DNSSEC
-@@ -936,7 +989,8 @@
+ static void dnssec_validate(struct frec *forward, struct dns_header *header,
+ 			    ssize_t plen, int status, time_t now)
+@@ -936,7 +989,8 @@ static void dnssec_validate(struct frec *forward, struct dns_header *header,
  		  if (status != STAT_OK)
  		    orig->work_counter++;
  		  
@@ -334,7 +365,7 @@
  		  plen = forward->stash_len;
  		  status = swap_to_tcp(forward, now, status, header, &plen, daemon->namebuff, forward->class, forward->sentto, &orig->work_counter, &orig->validate_counter);
  		  
-@@ -1032,6 +1086,8 @@
+@@ -1033,6 +1087,8 @@ static void dnssec_validate(struct frec *forward, struct dns_header *header,
  					      daemon->keyname, forward->class, get_id(),
  					      STAT_ISEQUAL(status, STAT_NEED_KEY) ? T_DNSKEY : T_DS)) && 
  		  (fd = allocate_rfd(&rfds, server)) != -1 &&
@@ -343,7 +374,7 @@
  		  (newstash = blockdata_alloc((char *)header, nn)) &&
  		  (new = get_new_frec(now, server, 1)))
  		{
-@@ -1072,7 +1128,7 @@
+@@ -1073,7 +1129,7 @@ static void dnssec_validate(struct frec *forward, struct dns_header *header,
  		  daemon->srv_save = NULL;
  		  
  #ifdef HAVE_CONNTRACK
@@ -352,7 +383,7 @@
  		    set_outgoing_mark(orig, fd);
  #endif
  
-@@ -1241,13 +1297,16 @@
+@@ -1254,13 +1310,16 @@ void reply_query(int fd, time_t now)
  	return;
  #endif
        
@@ -371,7 +402,7 @@
        return;
      }
  
-@@ -1411,6 +1470,17 @@
+@@ -1427,6 +1486,17 @@ void return_reply(time_t now, struct frec *forward, struct dns_header *header, s
      daemon->metrics[METRIC_WORK_HWM] = daemon->limit[LIMIT_WORK] - forward->work_counter;
  #endif
    
@@ -389,16 +420,16 @@
    if (option_bool(OPT_NO_REBIND))
      check_rebind = !(forward->flags & FREC_NOREBIND);
    
-@@ -1428,7 +1498,7 @@
+@@ -1444,7 +1514,7 @@ void return_reply(time_t now, struct frec *forward, struct dns_header *header, s
    if ((nn = process_reply(header, now, forward->sentto, (size_t)n, check_rebind, no_cache_dnssec, cache_secure, bogusanswer, 
  			  forward->flags & FREC_AD_QUESTION, forward->flags & FREC_DO_QUESTION, 
  			  !(forward->flags & FREC_HAS_PHEADER), &forward->frec_src.source,
--			  ((unsigned char *)header) + daemon->edns_pktsz, ede)))
-+			  ((unsigned char *)header) + daemon->edns_pktsz, ede, &forward->app_policy)))
+-			  daemon->edns_pktsz, ede)))
++			  daemon->edns_pktsz, ede, &forward->app_policy)))
      {
        struct frec_src *src, *prev;
        int do_trunc;
-@@ -1566,6 +1636,7 @@
+@@ -1582,6 +1652,7 @@ static size_t answer_disallowed(struct dns_header *header, size_t qlen, u32 mark
   
  void receive_query(struct listener *listen, time_t now)
  {
@@ -406,12 +437,12 @@
    struct dns_header *header = (struct dns_header *)daemon->packet;
    union mysockaddr source_addr;
    unsigned char *pheader;
-@@ -1930,8 +2001,14 @@
+@@ -1946,8 +2017,14 @@ void receive_query(struct listener *listen, time_t now)
    else
      {
        int cacheable;
 -
-       n = add_edns0_config(header, n, ((unsigned char *)header) + daemon->edns_pktsz, &source_addr, now, &cacheable);
+       n = add_edns0_config(header, n, daemon->edns_pktsz, &source_addr, now, &cacheable);
 +      if (!dns_policy_prepare(&source_addr, &dst_addr, IPPROTO_UDP, daemon->namebuff, &policy))
 +        {
 +          m = dns_policy_failure(header, n);
@@ -422,7 +453,7 @@
        saved_question = blockdata_alloc((char *) header, (size_t)n);
  
        if (!cacheable)
-@@ -2010,7 +2087,7 @@
+@@ -2026,7 +2103,7 @@ void receive_query(struct listener *listen, time_t now)
        saved_question = NULL;
  
        forward_query(fd, &source_addr, &dst_addr, if_index, header, (size_t)n,
@@ -431,25 +462,25 @@
      }
  
    blockdata_free(saved_question);
-@@ -2020,7 +2097,7 @@
- /* Send query in packet, qsize to a server determined by first,last,start and
-    get the reply. return reply size. */
- static ssize_t tcp_talk(int first, int last, int start, unsigned char *packet,  size_t qsize,
--			int have_mark, unsigned int mark, struct server **servp)
-+			int have_mark, unsigned int mark, int policy_mark, struct server **servp)
+@@ -2036,7 +2113,7 @@ void receive_query(struct listener *listen, time_t now)
+ /* Send query in header, qsize to a server determined by first,last,start and
+    get the reply into the buffer passed by outbuff. Return reply size. */
+ static ssize_t tcp_talk(int first, int last, int start, struct dns_header *header, size_t qsize,
+-			struct iovec *recvbuff, int have_mark, unsigned int mark, struct server **servp)
++			struct iovec *recvbuff, int have_mark, unsigned int mark, int policy_mark, struct server **servp)
  {
    int firstsendto = -1;
-   u16 *length = (u16 *)packet;
-@@ -2071,17 +2148,35 @@
+   u16 length;
+@@ -2086,17 +2163,35 @@ static ssize_t tcp_talk(int first, int last, int start, struct dns_header *heade
+       *servp = serv = daemon->serverarray[start];
        
-       *length = htons(qsize);
-       
+     retry:
 +      /* A connected TCP socket belongs to its original policy exit. */
 +      if (policy_mark && serv->tcpfd != -1)
 +        {
 +          unsigned int connected_mark;
-+          socklen_t length = sizeof(connected_mark);
-+          if (getsockopt(serv->tcpfd, SOL_SOCKET, SO_MARK, &connected_mark, &length) == -1 ||
++          socklen_t mlen = sizeof(connected_mark);
++          if (getsockopt(serv->tcpfd, SOL_SOCKET, SO_MARK, &connected_mark, &mlen) == -1 ||
 +              connected_mark != mark)
 +            { close(serv->tcpfd); serv->tcpfd = -1; }
 +        }
@@ -482,25 +513,26 @@
  	    setsockopt(serv->tcpfd, SOL_SOCKET, SO_MARK, &daemon->outgoing_mark, sizeof(unsigned int));
  
  	  if ((!local_bind(serv->tcpfd,  &serv->source_addr, serv->interface, 0, 1)))
-@@ -2181,7 +2276,7 @@
+@@ -2207,7 +2302,7 @@ static ssize_t tcp_talk(int first, int last, int start, struct dns_header *heade
     Resend the query (in header) via TCP */
  int tcp_from_udp(time_t now, int status, struct dns_header *header, ssize_t *plenp, 
  		 int class, char *name, struct server *server, 
 -		 int *keycount, int *validatecount)
 +		 int *keycount, int *validatecount, struct frec *forward)
  {
-   unsigned char *packet = whine_malloc(65536 + MAXDNAME + RRFIXEDSZ + sizeof(u16));
-   struct dns_header *new_header = (struct dns_header *)&packet[2];
-@@ -2213,11 +2308,14 @@
+   int start, first, last, new_status;
+   ssize_t n = *plenp;
+@@ -2236,12 +2331,15 @@ int tcp_from_udp(time_t now, int status, struct dns_header *header, ssize_t *ple
  	log_query_mysockaddr(F_NOEXTRA | F_DNSSEC | F_SERVER, name, &server->addr,
  			     STAT_ISEQUAL(status, STAT_NEED_KEY) ? "dnssec-query[DNSKEY]" : "dnssec-query[DS]", 0);
  
--      if ((n = tcp_talk(first, last, start, packet, n, 0, 0, &server)) == 0)
-+      if ((n = tcp_talk(first, last, start, packet, n, forward->app_policy.managed,
+-      if ((n = tcp_talk(first, last, start, header, n, &recvbuff, 0, 0, &server)) == 0)
++      if ((n = tcp_talk(first, last, start, header, n, &recvbuff, forward->app_policy.managed,
 +                        forward->sdk23916_mark, forward->app_policy.managed, &server)) == 0)
  	new_status = STAT_ABANDONED;
        else
  	{
+ 	  struct dns_header *new_header = (struct dns_header *)recvbuff.iov_base;
 -	  new_status = tcp_key_recurse(now, status, new_header, n, class, daemon->namebuff, daemon->keyname, server, 0, 0, keycount, validatecount);
 +	  new_status = tcp_key_recurse(now, status, new_header, n, class, daemon->namebuff, daemon->keyname, server,
 +                                       forward->app_policy.managed, forward->sdk23916_mark,
@@ -508,7 +540,7 @@
  	  
  	  if (STAT_ISEQUAL(status, STAT_OK))
  	    {
-@@ -2256,7 +2354,7 @@
+@@ -2284,7 +2382,7 @@ int tcp_from_udp(time_t now, int status, struct dns_header *header, ssize_t *ple
  /* Recurse down the key hierarchy */
  static int tcp_key_recurse(time_t now, int status, struct dns_header *header, size_t n, 
  			   int class, char *name, char *keyname, struct server *server, 
@@ -516,17 +548,17 @@
 +			   int have_mark, unsigned int mark, int policy_mark, int *keycount, int *validatecount)
  {
    int first, last, start, new_status;
-   unsigned char *packet = NULL;
-@@ -2317,7 +2415,7 @@
- 	  break;
- 	}
+   struct iovec new_packet;
+@@ -2334,7 +2432,7 @@ static int tcp_key_recurse(time_t now, int status, struct dns_header *header, si
+ 				STAT_ISEQUAL(new_status, STAT_NEED_KEY) ? T_DNSKEY : T_DS);
        
--      if ((m = tcp_talk(first, last, start, packet, m, have_mark, mark, &server)) == 0)
-+      if ((m = tcp_talk(first, last, start, packet, m, have_mark, mark, policy_mark, &server)) == 0)
+       if ((start = dnssec_server(server, keyname, STAT_ISEQUAL(new_status, STAT_NEED_DS), &first, &last)) == -1 ||
+-	  (m = tcp_talk(first, last, start, query_header, m, &new_packet, have_mark, mark, &server)) == 0)
++	  (m = tcp_talk(first, last, start, query_header, m, &new_packet, have_mark, mark, policy_mark, &server)) == 0)
  	{
  	  new_status = STAT_ABANDONED;
  	  break;
-@@ -2330,7 +2428,7 @@
+@@ -2348,7 +2446,7 @@ static int tcp_key_recurse(time_t now, int status, struct dns_header *header, si
  			   STAT_ISEQUAL(new_status, STAT_NEED_KEY) ? "dnssec-query[DNSKEY]" : "dnssec-query[DS]", 0);
        
        new_status = tcp_key_recurse(now, new_status, new_header, m, class, name, keyname, server,
@@ -535,50 +567,48 @@
        
        daemon->log_display_id = log_save;
        
-@@ -2354,6 +2452,8 @@
- unsigned char *tcp_request(int confd, time_t now,
- 			   union mysockaddr *local_addr, struct in_addr netmask, int auth_dns)
+@@ -2371,6 +2469,8 @@ static int tcp_key_recurse(time_t now, int status, struct dns_header *header, si
+ void tcp_request(int confd, time_t now, struct iovec *bigbuff, 
+ 		 union mysockaddr *local_addr, struct in_addr netmask, int auth_dns)
  {
 +  struct dns_policy_context policy = {0};
 +  union all_addr policy_local;
-   size_t size = 0, saved_size = 0;
+   size_t size = 0;
    int norebind = 0;
  #ifdef HAVE_CONNTRACK
-@@ -2479,6 +2579,11 @@
+@@ -2507,6 +2607,12 @@ void tcp_request(int confd, time_t now, struct iovec *bigbuff,
+ 		    do_bit = 1; /* do bit */ 
  		}
  
- 	      size = add_edns0_config(header, size, ((unsigned char *) header) + 65536, &peer_addr, now, &cacheable);
 +              if (local_addr->sa.sa_family == AF_INET6) policy_local.addr6 = local_addr->in6.sin6_addr;
 +              else policy_local.addr4 = local_addr->in.sin_addr;
 +              if (!dns_policy_prepare(&peer_addr, &policy_local, IPPROTO_TCP, daemon->namebuff, &policy))
 +                ede = EDE_BLOCKED;
 +              if (policy.managed) cacheable = 0;
- 
++
  #ifdef HAVE_CONNTRACK
  	      /* Get connection mark of incoming query to set on outgoing connections. */
-@@ -2630,7 +2735,30 @@
+ 	      if (option_bool(OPT_CONNTRACK) || option_bool(OPT_CMARK_ALST_EN))
+@@ -2654,7 +2760,27 @@ void tcp_request(int confd, time_t now, struct iovec *bigbuff,
  #endif
  		  
  		  /* Loop round available servers until we succeed in connecting to one. */
--		  if ((m = tcp_talk(first, last, start, packet, size, have_mark, mark, &serv)) == 0)
+-		  if ((m = tcp_talk(first, last, start, header, size, bigbuff, have_mark, mark, &serv)) == 0)
 +                  if (policy.managed) { have_mark = 1; mark = policy.selected.mark; }
-+                  m = tcp_talk(first, last, start, packet, size, have_mark, mark, policy.managed, &serv);
++                  m = tcp_talk(first, last, start, header, size, bigbuff, have_mark, mark, policy.managed, &serv);
 +                  if (m && policy.managed)
 +                    {
 +                      struct policy_result selected;
-+                      int decision = dns_policy_answer(header, m, &policy, &selected);
-+                      if (decision < 0) m = dns_policy_failure(header, m);
++                      int decision = dns_policy_answer(bigbuff->iov_base, m, &policy, &selected);
++                      if (decision < 0) m = dns_policy_failure(bigbuff->iov_base, m);
 +                      else if (decision > 0 && selected.mark != mark)
 +                        {
-+                          blockdata_retrieve(saved_question, saved_size, header);
-+                          size = saved_size;
-+                          extract_request(header, size, daemon->namebuff, NULL, NULL);
 +                          mark = selected.mark; policy.selected = selected;
-+                          m = tcp_talk(first, last, start, packet, size, 1, mark, 1, &serv);
++                          m = tcp_talk(first, last, start, header, size, bigbuff, 1, mark, 1, &serv);
 +                          if (m) {
-+                            decision = dns_policy_answer(header, m, &policy, &selected);
++                            decision = dns_policy_answer(bigbuff->iov_base, m, &policy, &selected);
 +                            if (decision < 0 || (decision > 0 && selected.mark != mark))
-+                              m = dns_policy_failure(header, m);
++                              m = dns_policy_failure(bigbuff->iov_base, m);
 +                            else if (decision > 0) policy.selected = selected;
 +                          }
 +                        }
@@ -588,27 +618,29 @@
  		    ede = EDE_NETERR;
  		  else
  		    {
-@@ -2652,7 +2780,7 @@
- 			      int keycount = daemon->limit[LIMIT_WORK]; /* Limit to number of DNSSEC questions, to catch loops and avoid filling cache. */
+@@ -2679,7 +2805,7 @@ void tcp_request(int confd, time_t now, struct iovec *bigbuff,
  			      int validatecount = daemon->limit[LIMIT_CRYPTO]; 
- 			      int status = tcp_key_recurse(now, STAT_OK, header, m, 0, daemon->namebuff, daemon->keyname, 
+ 			      /* tcp_key_recurse() may overwrite packetbuf, and thuse *header is now invalid */
+ 			      int status = tcp_key_recurse(now, STAT_OK, out_header, m, 0, daemon->namebuff, daemon->keyname, 
 -							   serv, have_mark, mark, &keycount, &validatecount);
 +							   serv, have_mark, mark, policy.managed, &keycount, &validatecount);
  			      char *result, *domain = "result";
  			      
  			      union all_addr a;
-@@ -2710,7 +2838,7 @@
+@@ -2739,7 +2865,7 @@ void tcp_request(int confd, time_t now, struct iovec *bigbuff,
  		      
- 		      m = process_reply(header, now, serv, (unsigned int)m, 
+ 		      m = process_reply(out_header, now, serv, (unsigned int)m, 
  					option_bool(OPT_NO_REBIND) && !norebind, no_cache_dnssec, cache_secure, bogusanswer,
--					ad_reqd, do_bit, !have_pseudoheader, &peer_addr, ((unsigned char *)header) + 65536, ede);
-+					ad_reqd, do_bit, !have_pseudoheader, &peer_addr, ((unsigned char *)header) + 65536, ede, &policy);
+-					ad_reqd, do_bit, !have_pseudoheader, &peer_addr, 65536, ede);
++					ad_reqd, do_bit, !have_pseudoheader, &peer_addr, 65536, ede, &policy);
  
  		      /* process_reply() adds pheader itself */
  		      have_pseudoheader = 0; 
+diff --git a/src/ipset.c b/src/ipset.c
+index c30a8bd..db126e3 100644
 --- a/src/ipset.c
 +++ b/src/ipset.c
-@@ -94,7 +94,7 @@
+@@ -94,7 +94,7 @@ void ipset_init(void)
    die (_("failed to create IPset control socket: %s"), NULL, EC_MISC);
  }
  
@@ -617,7 +649,7 @@
  {
    struct nlmsghdr *nlh;
    struct my_nfgenmsg *nfg;
-@@ -114,6 +114,10 @@
+@@ -114,6 +114,10 @@ static int new_add_to_ipset(const char *setname, const union all_addr *ipaddr, i
    nlh->nlmsg_len = NL_ALIGN(sizeof(struct nlmsghdr));
    nlh->nlmsg_type = (remove ? IPSET_CMD_DEL : IPSET_CMD_ADD) | (NFNL_SUBSYS_IPSET << 8);
    nlh->nlmsg_flags = NLM_F_REQUEST;
@@ -628,7 +660,7 @@
    
    nfg = (struct my_nfgenmsg *)(buffer + nlh->nlmsg_len);
    nlh->nlmsg_len += NL_ALIGN(sizeof(struct my_nfgenmsg));
-@@ -124,6 +128,10 @@
+@@ -124,6 +128,10 @@ static int new_add_to_ipset(const char *setname, const union all_addr *ipaddr, i
    proto = IPSET_PROTOCOL;
    add_attr(nlh, IPSET_ATTR_PROTOCOL, sizeof(proto), &proto);
    add_attr(nlh, IPSET_ATTR_SETNAME, strlen(setname) + 1, setname);
@@ -639,7 +671,7 @@
    nested[0] = (struct my_nlattr *)(buffer + NL_ALIGN(nlh->nlmsg_len));
    nlh->nlmsg_len += NL_ALIGN(sizeof(struct my_nlattr));
    nested[0]->nla_type = NLA_F_NESTED | IPSET_ATTR_DATA;
-@@ -136,6 +144,10 @@
+@@ -136,6 +144,10 @@ static int new_add_to_ipset(const char *setname, const union all_addr *ipaddr, i
    nested[1]->nla_len = (u8 *)buffer + NL_ALIGN(nlh->nlmsg_len) - (u8 *)nested[1];
    nested[0]->nla_len = (u8 *)buffer + NL_ALIGN(nlh->nlmsg_len) - (u8 *)nested[0];
  	
@@ -650,7 +682,7 @@
    while (retry_send(sendto(ipset_sock, buffer, nlh->nlmsg_len, 0,
  			   (struct sockaddr *)&snl, sizeof(snl))));
  								    
-@@ -149,7 +161,7 @@
+@@ -149,7 +161,7 @@ int add_to_ipset(const char *setname, const union all_addr *ipaddr, int flags, i
    if (flags & F_IPV6)
        af = AF_INET6;
  
@@ -659,11 +691,10 @@
  
    if (ret == -1)
       my_syslog(LOG_ERR, _("failed to update ipset %s: %s"), setname, strerror(errno));
-@@ -157,4 +169,51 @@
+@@ -157,4 +169,51 @@ int add_to_ipset(const char *setname, const union all_addr *ipaddr, int flags, i
    return ret;
  }
  
--#endif
 +
 +/* Parent-only socket: TCP children request writes over the existing IPC.
 +   The caller shares one deadline across every address in the answer. */
@@ -711,65 +742,15 @@
 +  return -1;
 +}
 +
-+#endif
---- a/src/rfc1035.c
-+++ b/src/rfc1035.c
-@@ -757,9 +757,12 @@
- */
- int extract_addresses(struct dns_header *header, size_t qlen, char *name, time_t now, 
- 		      struct ipsets *ipsets, struct ipsets *nftsets, int check_rebind,
--		      int no_cache_dnssec, int secure)
-+		      int no_cache_dnssec, int secure, struct dns_policy_batch *batch)
- {
-   unsigned char *p, *p1, *endrr, *namep;
-+  if (batch->selected) {
-+    ipsets = nftsets = NULL; /* The selected rule owns the app answer. */
-+  }
-   int j, qtype, qclass, aqtype, aqclass, ardlen, res;
-   unsigned long ttl;
-   union all_addr addr;
-@@ -1073,7 +1076,10 @@
- 
- 		  if (flags & (F_IPV4 | F_IPV6))
- 		    {
--		      /* If we're a child process, send this to the parent,
-+		      if (batch->selected && !dns_policy_collect(batch, &addr, flags))
-+                        return 3;
-+
-+                      /* If we're a child process, send this to the parent,
- 			 since the ipset and nfset access is not re-entrant. */
- #ifdef HAVE_IPSET
- 		      if (ipsets)
---- a/src/ubus.c
-+++ b/src/ubus.c
-@@ -54,8 +54,21 @@
- 
- static void ubus_subscribe_cb(struct ubus_context *ctx, struct ubus_object *obj);
- 
-+static int ubus_handle_app_policy(struct ubus_context *ctx, struct ubus_object *obj,
-+                                  struct ubus_request_data *req, const char *method,
-+                                  struct blob_attr *msg)
-+{
-+  (void)obj; (void)method; (void)msg;
-+  if (blob_buf_init(&b, BLOBMSG_TYPE_TABLE) ||
-+      blobmsg_add_u32(&b, "active_generation", dns_policy_generation()) ||
-+      blobmsg_add_u32(&b, "pid", getpid()))
-+    return UBUS_STATUS_UNKNOWN_ERROR;
-+  return ubus_send_reply(ctx, req, b.head);
-+}
-+
- static const struct ubus_method ubus_object_methods[] = {
-   UBUS_METHOD_NOARG("metrics", ubus_handle_metrics),
-+  UBUS_METHOD_NOARG("app_policy_status", ubus_handle_app_policy),
- #ifdef HAVE_CONNTRACK
-   UBUS_METHOD("set_connmark_allowlist", ubus_handle_set_connmark_allowlist, set_connmark_allowlist_policy),
  #endif
+diff --git a/src/nftset.c b/src/nftset.c
+index 78ea293..676f3b0 100644
 --- a/src/nftset.c
 +++ b/src/nftset.c
-@@ -38,2 +38,42 @@
+@@ -38,6 +38,46 @@ void nftset_init()
    nft_ctx_buffer_error(ctx);
-+}
-+
+ }
+ 
 +/* Commit all addresses in a DNS answer in one nft transaction. */
 +int dns_policy_write_nftset(const struct dns_policy_ip *items, size_t count, uint64_t deadline)
 +{
@@ -808,4 +789,67 @@
 + out:
 +  free(commands);
 +  return ok;
- }
++}
++
+ int add_to_nftset(const char *setname, const union all_addr *ipaddr, int flags, int remove)
+ {
+   const char *cmd = remove ? cmd_del : cmd_add;
+diff --git a/src/rfc1035.c b/src/rfc1035.c
+index 338756e..97155a6 100644
+--- a/src/rfc1035.c
++++ b/src/rfc1035.c
+@@ -767,9 +767,12 @@ static int log_txt(char *name, unsigned char *p, const int ardlen, int flag)
+ */
+ int extract_addresses(struct dns_header *header, size_t qlen, char *name, time_t now, 
+ 		      struct ipsets *ipsets, struct ipsets *nftsets, int check_rebind,
+-		      int no_cache_dnssec, int secure)
++		      int no_cache_dnssec, int secure, struct dns_policy_batch *batch)
+ {
+   unsigned char *p, *p1, *endrr, *namep;
++  if (batch->selected) {
++    ipsets = nftsets = NULL; /* The selected rule owns the app answer. */
++  }
+   int j, qtype, qclass, aqtype, aqclass, ardlen, res;
+   unsigned long ttl;
+   union all_addr addr;
+@@ -1083,7 +1086,10 @@ int extract_addresses(struct dns_header *header, size_t qlen, char *name, time_t
+ 
+ 		  if (flags & (F_IPV4 | F_IPV6))
+ 		    {
+-		      /* If we're a child process, send this to the parent,
++		      if (batch->selected && !dns_policy_collect(batch, &addr, flags))
++                        return 3;
++
++                      /* If we're a child process, send this to the parent,
+ 			 since the ipset and nfset access is not re-entrant. */
+ #ifdef HAVE_IPSET
+ 		      if (ipsets)
+diff --git a/src/ubus.c b/src/ubus.c
+index 7dba879..694e4c4 100644
+--- a/src/ubus.c
++++ b/src/ubus.c
+@@ -54,8 +54,21 @@ static int ubus_handle_set_connmark_allowlist(struct ubus_context *ctx, struct u
+ 
+ static void ubus_subscribe_cb(struct ubus_context *ctx, struct ubus_object *obj);
+ 
++static int ubus_handle_app_policy(struct ubus_context *ctx, struct ubus_object *obj,
++                                  struct ubus_request_data *req, const char *method,
++                                  struct blob_attr *msg)
++{
++  (void)obj; (void)method; (void)msg;
++  if (blob_buf_init(&b, BLOBMSG_TYPE_TABLE) ||
++      blobmsg_add_u32(&b, "active_generation", dns_policy_generation()) ||
++      blobmsg_add_u32(&b, "pid", getpid()))
++    return UBUS_STATUS_UNKNOWN_ERROR;
++  return ubus_send_reply(ctx, req, b.head);
++}
++
+ static const struct ubus_method ubus_object_methods[] = {
+   UBUS_METHOD_NOARG("metrics", ubus_handle_metrics),
++  UBUS_METHOD_NOARG("app_policy_status", ubus_handle_app_policy),
+ #ifdef HAVE_CONNTRACK
+   UBUS_METHOD("set_connmark_allowlist", ubus_handle_set_connmark_allowlist, set_connmark_allowlist_policy),
+ #endif
+-- 
+2.34.1
+
