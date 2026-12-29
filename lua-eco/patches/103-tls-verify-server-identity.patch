@@ -1,0 +1,134 @@
+Subject: [PATCH] tls: verify server identity before the handshake
+Upstream: https://github.com/zhaojh329/lua-eco/commit/4867aaec413be16229fef155aa69fc316f477ec8
+Upstream-SSL: https://github.com/zhaojh329/ssl/commit/952861f487eb55436bc3eb76d5fb5202f8ad5764
+
+Backport the OpenSSL/wolfSSL identity checks and owned-context verification.
+Also pass server_name before the handshake and default HTTPS identity to the
+URL host: these prerequisites are absent in this Lua 5.3 version. Preserve
+explicit insecure mode and caller-owned context policy. Copy HTTP options
+so reusing them for another URL cannot retain the previous server identity.
+
+--- a/http/client.lua
++++ b/http/client.lua
+@@ -376,10 +376,18 @@
+     end
+ 
+     local sock
++    local tls_options
++    if scheme_info.use_ssl then
++        tls_options = {}
++        for k, v in pairs(opts) do
++            tls_options[k] = v
++        end
++        tls_options.server_name = opts.server_name or host
++    end
+ 
+     for _, a in ipairs(addresses) do
+         if scheme_info.use_ssl then
+-            sock, err = ssl.connect(a.address, port, opts, a.type == dns.TYPE_AAAA)
++            sock, err = ssl.connect(a.address, port, tls_options, a.type == dns.TYPE_AAAA)
+         else
+             sock, err = socket.connect_tcp(a.address, port, a.type == dns.TYPE_AAAA)
+         end
+--- a/ssl.lua
++++ b/ssl.lua
+@@ -203,6 +203,10 @@
+     return setmetatable({ ctx = ctx, sock = sock, insecure = options.insecure }, srv_metatable)
+ end
+ 
++-- options.server_name is the DNS name or IP identity checked before handshake.
++-- Caller-owned contexts must configure require_validation() before use; their
++-- policy is not changed here. Use separate contexts for different policies.
++-- Without server_name, only the certificate chain is checked.
+ function M.connect(ipaddr, port, options, ipv6)
+     options = options or {}
+ 
+@@ -218,6 +222,7 @@
+ 
+     if not ctx then
+         ctx = ssl.context()
++        ctx:require_validation(not options.insecure)
+         local ok, err = set_ssl_opt(ctx, options or {})
+         if not ok then
+             sock:close()
+@@ -229,6 +234,9 @@
+     end
+ 
+     local ssock = ctx:new(sock:getfd(), options.insecure)
++    if options.server_name then
++        ssock:set_server_name(options.server_name)
++    end
+ 
+     local ok, err = ssock:handshake()
+     if not ok then
+--- a/ssl/openssl.c
++++ b/ssl/openssl.c
+@@ -3,6 +3,7 @@
+  * Author: Jianhui Zhao <zhaojh329@gmail.com>
+  */
+ 
++#include <arpa/inet.h>
+ #include <string.h>
+ 
+ #include "ssl.h"
+@@ -110,6 +111,17 @@
+ 
+     if (ssl->err == SSL_ERROR_SSL) {
+         int used;
++
++#ifndef WOLFSSL_SSL_H
++        if (ERR_GET_REASON(ERR_peek_error()) == SSL_R_CERTIFICATE_VERIFY_FAILED) {
++            long verify_error = SSL_get_verify_result(ssl_to_openssl(ssl));
++
++            snprintf(buf, len, "certificate verify failed (%ld): %s",
++                     verify_error, X509_verify_cert_error_string(verify_error));
++            return buf;
++        }
++#endif
++
+ #if OPENSSL_VERSION_MAJOR < 3
+         ssl->err = ERR_peek_error_line_data(&file, &line, &data, &flags);
+ #else
+@@ -287,7 +299,41 @@
+ 
+ void ssl_set_server_name(struct ssl *ssl, const char *name)
+ {
+-    SSL_set_tlsext_host_name(ssl_to_openssl(ssl), name);
++    SSL *ossl = ssl_to_openssl(ssl);
++    unsigned char addr[16];
++    bool is_ip = inet_pton(AF_INET, name, addr) == 1 ||
++                 inet_pton(AF_INET6, name, addr) == 1;
++
++    if (!is_ip)
++        SSL_set_tlsext_host_name(ossl, name);
++
++#ifdef WOLFSSL_SSL_H
++#if LIBWOLFSSL_VERSION_HEX >= 0x05009001
++    /* Use the inherited mode: wolfSSL 5.9.1 can enforce IP checks even with SSL_VERIFY_NONE. */
++    if (is_ip && SSL_get_verify_mode(ossl) != SSL_VERIFY_NONE)
++        wolfSSL_check_ip_address(ossl, name);
++    else
++#endif
++        wolfSSL_check_domain_name(ossl, name);
++#elif OPENSSL_VERSION_NUMBER >= 0x30000000L
++    SSL_set_hostflags(ossl, X509_CHECK_FLAG_NO_PARTIAL_WILDCARDS);
++    SSL_set1_host(ossl, name);
++#elif OPENSSL_VERSION_NUMBER >= 0x10100000L
++    SSL_set_hostflags(ossl, X509_CHECK_FLAG_NO_PARTIAL_WILDCARDS);
++
++    if (is_ip)
++        X509_VERIFY_PARAM_set1_ip_asc(SSL_get0_param(ossl), name);
++    else
++        SSL_set1_host(ossl, name);
++#else
++    X509_VERIFY_PARAM_set_hostflags(SSL_get0_param(ossl),
++                                   X509_CHECK_FLAG_NO_PARTIAL_WILDCARDS);
++
++    if (is_ip)
++        X509_VERIFY_PARAM_set1_ip_asc(SSL_get0_param(ossl), name);
++    else
++        X509_VERIFY_PARAM_set1_host(SSL_get0_param(ossl), name, 0);
++#endif
+ }
+ 
+ static void ssl_verify_cert(SSL *ssl, void (*on_verify_error)(int error, const char *str, void *arg), void *arg)

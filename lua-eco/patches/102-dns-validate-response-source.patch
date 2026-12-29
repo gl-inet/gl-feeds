@@ -1,0 +1,256 @@
+Subject: [PATCH] dns: validate response sources and questions
+Upstream: https://github.com/zhaojh329/lua-eco/commit/0a13fdbd13e2b3cf9a3ba0913206e3f62928fa48
+
+Backport the matching and connected-UDP behavior to the Lua 5.3 parser.
+Keep label boundaries in question comparisons and use a monotonic deadline;
+the old eco.time.now() cannot supply one. Preserve public answer fields.
+
+--- a/dns.c
++++ b/dns.c
+@@ -2,6 +2,7 @@
+ /* DNS helpers backported from lua-eco 7a4685395320. */
+ 
+ #include <sys/random.h>
++#include <time.h>
+ #include <errno.h>
+ #include <stdint.h>
+ #include <string.h>
+@@ -32,7 +33,23 @@
+     return 1;
+ }
+ 
++/* The old eco.time.now() uses wall time, not CLOCK_MONOTONIC. */
++static int lua_monotonic(lua_State *L)
++{
++    struct timespec ts;
++
++    if (clock_gettime(CLOCK_MONOTONIC, &ts) < 0) {
++        lua_pushnil(L);
++        lua_pushstring(L, strerror(errno));
++        return 2;
++    }
++
++    lua_pushnumber(L, ts.tv_sec + ts.tv_nsec / 1000000000.0);
++    return 1;
++}
++
+ static const luaL_Reg funcs[] = {
++    {"monotonic", lua_monotonic},
+     {"transaction_id", lua_transaction_id},
+     {NULL, NULL}
+ };
+--- a/dns.lua
++++ b/dns.lua
+@@ -83,7 +83,7 @@
+         id, flags, nqs, nan, nns, nar, name, opts.type or M.TYPE_A, M.CLASS_IN)
+ end
+ 
+-local function decode_name(buf, pos)
++local function decode_name(buf, pos, wire)
+     local labels = {}
+     local nptrs = 0
+     local p = pos
+@@ -99,10 +99,13 @@
+             if nptrs == 0 then
+                 pos = pos + 1
+             end
+-            break
+-        end
+-
+-        if fst & 0xc0 ~= 0 then
++            if wire then
++                return table.concat(labels) .. '\0', pos
++            end
++            return table.concat(labels, '.'), pos
++        end
++
++        if fst & 0xc0 == 0xc0 then
+             -- being a pointer
+             if nptrs == 0 then
+                 pos = pos + 2
+@@ -117,9 +120,12 @@
+ 
+             p = ((fst & 0x3f) << 8) + snd + 1
+         else
++            if fst > 63 or p + fst > #buf then
++                return nil, 'malformed name'
++            end
+             -- being a label
+             local label = buf:sub(p + 1, p + fst)
+-            labels[#labels + 1] = label
++            labels[#labels + 1] = wire and (string.char(fst) .. label) or label
+ 
+             p = p + fst + 1
+ 
+@@ -129,7 +135,7 @@
+         end
+     end
+ 
+-    return table.concat(labels, '.'), pos
++    return nil, 'too many name pointers'
+ end
+ 
+ local function parse_section(answers, section, buf, start_pos, size)
+@@ -346,60 +352,49 @@
+     return pos
+ end
+ 
+-local function parse_response(buf, id)
+-    local n = #buf
+-    if n < 12 then
+-        return nil, 'truncated';
+-    end
+-
+-    -- header layout: ident flags nqs nan nns nar
+-    local ans_id, flags, nqs, nan = string.unpack('>I2I2I2I2', buf)
+-
+-    if ans_id ~= id then
+-        return nil, 'id mismatch'
+-    end
+-
+-    if flags & 0x8000 == 0 then
+-        return nil, 'bad QR flag in the DNS response'
+-    end
+-
++-- Fold ASCII only; wire-format labels preserve boundaries and embedded NULs.
++local function fold_name(name)
++    return (name:gsub('[A-Z]', function(c)
++        return string.char(c:byte() + 32)
++    end))
++end
++
++local function parse_response(buf, req)
++    if #buf < 12 or buf:sub(1, 2) ~= req:sub(1, 2) then
++        return nil
++    end
++
++    local _, flags, nqs, nan = string.unpack('>I2I2I2I2', buf)
++    if flags & 0x8000 == 0 or (buf:byte(3) & 0x78) ~= (req:byte(3) & 0x78)
++        or nqs ~= 1 then
++        return nil
++    end
++
++    local name, pos = decode_name(buf, 13, true)
++    local req_name, req_pos = decode_name(req, 13, true)
++    if not name or not req_name or pos + 3 > #buf
++        or fold_name(name) ~= fold_name(req_name)
++        or buf:sub(pos, pos + 3) ~= req:sub(req_pos, req_pos + 3) then
++        return nil
++    end
++
++    -- Only process errors and answers after matching the original question.
+     if flags & 0x200 ~= 0 then
+         return nil, 'truncated'
+     end
+ 
+     local code = flags & 0xf
+-
+-    if nqs ~= 1 then
+-        return nil, string.format('bad number of questions in DNS response: %d', nqs)
+-    end
+-
+-    -- skip the question part
+-    local ans_qname, pos = decode_name(buf, 13)
+-    if not ans_qname then
+-        return nil, pos
+-    end
+-
+-    if pos + 3 + nan * 12 > n then
+-        return nil, 'truncated';
+-    end
+-
+-    local qclass = string.unpack('>I2', buf:sub(pos + 2))
+-    if qclass ~= 1 then
+-        return nil, string.format('unknown query class %d in DNS response', qclass)
+-    end
+-
+-    pos = pos + 4
+-
+-    local answers = {}
+-
+     if code ~= 0 then
+         return nil, resolver_errstrs[code] or 'unknown'
+     end
+ 
++    if pos + 3 + nan * 12 > #buf then
++        return nil, 'truncated'
++    end
++
++    local answers = {}
+     local err
+-
+-    pos, err = parse_section(answers, M.SECTION_AN, buf, pos, nan)
+-
++    pos, err = parse_section(answers, M.SECTION_AN, buf, pos + 4, nan)
+     if not pos then
+         return nil, err
+     end
+@@ -407,19 +402,48 @@
+     return answers
+ end
+ 
+-local function query(s, id, req, nameserver)
++local function query(s, req, nameserver)
+     local host, port = nameserver[1], nameserver[2]
+-    local n, err = s:sendto(req, host, port)
++    local ok, err = s:connect(host, port)
++    if not ok then
++        return nil, string.format('connect "%s:%d" fail: %s', host, port, err)
++    end
++
++    local n
++    n, err = s:send(req)
+     if not n then
+-        return nil, string.format('sendto "%s:%d" fail: %s', host, port, err)
+-    end
+-
+-    local data, err = s:recv(512, 5.0)
+-    if not data then
+-        return nil, string.format('recv from "%s:%d" fail: %s', host, port, err)
+-    end
+-
+-    return parse_response(data, id)
++        return nil, string.format('send "%s:%d" fail: %s', host, port, err)
++    end
++
++    local now
++    now, err = dns.monotonic()
++    if not now then
++        return nil, err
++    end
++    local deadline = now + 5.0
++
++    while true do
++        now, err = dns.monotonic()
++        if not now then
++            return nil, err
++        end
++        local remaining = deadline - now
++        if remaining <= 0 then
++            return nil, string.format('recv from "%s:%d" fail: timeout', host, port)
++        end
++
++        local data
++        data, err = s:recvfrom(512, remaining)
++        if not data then
++            return nil, string.format('recv from "%s:%d" fail: %s', host, port, err)
++        end
++
++        local answers
++        answers, err = parse_response(data, req)
++        if answers or err then
++            return answers, err
++        end
++    end
+ end
+ 
+ --[[
+@@ -514,7 +538,7 @@
+             return nil, err
+         end
+ 
+-        answers, err = query(s, id, req, nameserver)
++        answers, err = query(s, req, nameserver)
+         s:close()
+ 
+         if answers then
