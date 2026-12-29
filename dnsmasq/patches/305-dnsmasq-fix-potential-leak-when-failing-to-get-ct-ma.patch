@@ -1,24 +1,20 @@
-From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
-From: GL.iNet <noreply@gl-inet.com>
-Subject: [PATCH] dnsmasq 2.92: defer ctmark fetch, SERVFAIL if mark unreadable
-
-Defer get_incoming_mark until after TCP query + EDNS0 processing when
-conntrack or CMARK allowlist is enabled. If mark cannot be read, reply
-SERVFAIL and avoid forwarding upstream (DNS leak mitigation).
-
-Apply after 304-feat-dnsmasq-support-config-mark-for-outgoing-packet.patch.
+From fc2c157a11deddfcc20d917aa5ec779e0d2fed31 Mon Sep 17 00:00:00 2001
+From: Codex <codex@local>
+Date: Tue, 29 Dec 2026 01:12:11 +0800
+Subject: [PATCH 08/11] 
+ 305-dnsmasq-fix-potential-leak-when-failing-to-get-ct-mark
 
 ---
- src/forward.c | 53 +++++++++++++++++++++++++++++++++++++++--------------
- 1 file changed, 38 insertions(+), 15 deletions(-)
+ src/forward.c | 50 +++++++++++++++++++++++++++++++++++---------------
+ 1 file changed, 35 insertions(+), 15 deletions(-)
 
 diff --git a/src/forward.c b/src/forward.c
-index 1111111..2222222 100644
+index ba3b7f9..4d074e3 100644
 --- a/src/forward.c
 +++ b/src/forward.c
-@@ -2386,21 +2386,6 @@ unsigned char *tcp_request(int confd, time_t now,
-   if (!packet || getpeername(confd, (struct sockaddr *)&peer_addr, &peer_len) == -1)
-     return packet;
+@@ -2401,21 +2401,6 @@ void tcp_request(int confd, time_t now, struct iovec *bigbuff,
+   if (getpeername(confd, (struct sockaddr *)&peer_addr, &peer_len) == -1)
+     return;
  
 -#ifdef HAVE_CONNTRACK
 -  /* Get connection mark of incoming query to set on outgoing connections. */
@@ -38,11 +34,10 @@ index 1111111..2222222 100644
    /* We can be configured to only accept queries from at-most-one-hop-away addresses. */
    if (option_bool(OPT_LOCAL_SERVICE))
      {
-@@ -2492,6 +2477,39 @@ unsigned char *tcp_request(int confd, time_t now,
+@@ -2522,6 +2507,41 @@ void tcp_request(int confd, time_t now, struct iovec *bigbuff,
+ 		    do_bit = 1; /* do bit */ 
  		}
  
- 	      size = add_edns0_config(header, size, ((unsigned char *) header) + 65536, &peer_addr, now, &cacheable);
-+
 +#ifdef HAVE_CONNTRACK
 +	      /* Get connection mark of incoming query to set on outgoing connections. */
 +	      if (option_bool(OPT_CONNTRACK) || option_bool(OPT_CMARK_ALST_EN))
@@ -58,23 +53,29 @@ index 1111111..2222222 100644
 +		}
 +	      if ((option_bool(OPT_CONNTRACK) || option_bool(OPT_CMARK_ALST_EN)) && !have_mark)
 +		{
-+		  header->hb3 = (header->hb3 & ~(HB3_AA | HB3_TC )) | HB3_QR;
-+		  header->hb4 = (header->hb4 & ~HB4_AD) | HB4_RA;
-+		  header->nscount = htons(0);
-+		  header->arcount = htons(0);
-+		  header->ancount = htons(0);
-+		  SET_RCODE(header, SERVFAIL);
-+		  m = resize_packet(header, size, have_pseudoheader ? pheader : NULL, 0);
++		  out_header->hb3 = (out_header->hb3 & ~(HB3_AA | HB3_TC)) | HB3_QR;
++		  out_header->hb4 = (out_header->hb4 & ~HB4_AD) | HB4_RA;
++		  out_header->nscount = htons(0);
++		  out_header->arcount = htons(0);
++		  out_header->ancount = htons(0);
++		  SET_RCODE(out_header, SERVFAIL);
++		  m = resize_packet(out_header, size, NULL, 0);
 +		  if (have_pseudoheader)
-+		    m = add_pseudoheader(header, m, ((unsigned char *) header) + daemon->edns_pktsz,
-+					      0, NULL, 0, do_bit, 0);
++		    m = add_pseudoheader(out_header, m, 65536, 0, NULL, 0, do_bit, 0);
 +		  check_log_writer(1);
-+		  *length = htons(m);
-+		  (void)read_write(confd, packet, m + sizeof(u16), 0);
++		  out_len = htons(m);
++		  out_iov[0].iov_len = sizeof(out_len);
++		  out_iov[0].iov_base = &out_len;
++		  out_iov[1].iov_len = m;
++		  out_iov[1].iov_base = bigbuff->iov_base;
++		  if (!read_writev(confd, out_iov, 2, RW_WRITE))
++		    break;
 +		  continue;
 +		}
 +#endif
-+
- 	      saved_question = blockdata_alloc((char *)header, (size_t)size);
- 	      saved_size = size;
- 	
+ 	      log_query_mysockaddr((auth_dns ? F_NOERR | F_AUTH : 0) | F_QUERY | F_FORWARD, daemon->namebuff,
+ 				   &peer_addr, NULL, qtype);
+ 	      
+-- 
+2.34.1
+
