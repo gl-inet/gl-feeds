@@ -1,6 +1,21 @@
+From 6d73cd892aded136f6b7ff3bcded13760cd603b4 Mon Sep 17 00:00:00 2001
+From: Codex <codex@local>
+Date: Tue, 29 Dec 2026 01:07:14 +0800
+Subject: [PATCH 02/11] 200-ubus_dns
+
+---
+ src/dnsmasq.c |  4 +++
+ src/dnsmasq.h | 12 +++++++++
+ src/forward.c |  2 +-
+ src/rfc1035.c | 74 ++++++++++++++++++++++++++++++++++++++++++++++++---
+ src/ubus.c    | 73 ++++++++++++++++++++++++++++++++++++++++++++++++++
+ 5 files changed, 161 insertions(+), 4 deletions(-)
+
+diff --git a/src/dnsmasq.c b/src/dnsmasq.c
+index 2c28767..0e22668 100644
 --- a/src/dnsmasq.c
 +++ b/src/dnsmasq.c
-@@ -2123,6 +2123,10 @@ static void do_tcp_connection(struct lis
+@@ -2184,6 +2184,10 @@ static void do_tcp_connection(struct listener *listener, time_t now, int slot)
        daemon->pipe_to_parent = pipefd[1];
      }
  
@@ -11,9 +26,11 @@
    /* The connected socket inherits non-blocking
       attribute from the listening socket. 
       Reset that here. */
+diff --git a/src/dnsmasq.h b/src/dnsmasq.h
+index 97dc718..60a3224 100644
 --- a/src/dnsmasq.h
 +++ b/src/dnsmasq.h
-@@ -1722,14 +1722,26 @@ void emit_dbus_signal(int action, struct
+@@ -1747,14 +1747,26 @@ void emit_dbus_signal(int action, struct dhcp_lease *lease, char *hostname);
  
  /* ubus.c */
  #ifdef HAVE_UBUS
@@ -40,9 +57,11 @@
  #endif
  
  /* ipset.c */
+diff --git a/src/forward.c b/src/forward.c
+index ee85cb1..b35298c 100644
 --- a/src/forward.c
 +++ b/src/forward.c
-@@ -803,7 +803,7 @@ static size_t process_reply(struct dns_h
+@@ -803,7 +803,7 @@ static size_t process_reply(struct dns_header *header, time_t now, struct server
  	  cache_secure = 0;
  	}
        
@@ -51,6 +70,8 @@
  	cache_secure = 0;
        
        /* check_for_bogus_wildcard() does its own caching, so
+diff --git a/src/rfc1035.c b/src/rfc1035.c
+index 16df1b1..338756e 100644
 --- a/src/rfc1035.c
 +++ b/src/rfc1035.c
 @@ -13,8 +13,10 @@
@@ -65,7 +86,7 @@
  
  /* EXTR_NAME_EXTRACT -> extract name
     EXTR_NAME_COMPARE -> compare name, case insensitive
-@@ -444,10 +446,65 @@ int private_net6(struct in6_addr *a, int
+@@ -452,10 +454,65 @@ int private_net6(struct in6_addr *a, int ban_localhost)
      ((u32 *)a)[0] == htonl(0x20010db8); /* RFC 6303 4.6 */
  }
  
@@ -132,7 +153,7 @@
    int done = 0;
    
    if (!(p = skip_questions(header, qlen)))
-@@ -464,7 +521,7 @@ int do_doctor(struct dns_header *header,
+@@ -472,7 +529,7 @@ int do_doctor(struct dns_header *header, size_t qlen, char *namebuff)
        
        GETSHORT(qtype, p); 
        GETSHORT(qclass, p);
@@ -141,7 +162,7 @@
        GETSHORT(rdlen, p);
        
        if (qclass == C_IN && qtype == T_A)
-@@ -475,6 +532,9 @@ int do_doctor(struct dns_header *header,
+@@ -483,6 +540,9 @@ int do_doctor(struct dns_header *header, size_t qlen, char *namebuff)
  	  if (!CHECK_LEN(header, p, qlen, INADDRSZ))
  	    return done;
  	  
@@ -151,7 +172,7 @@
  	  /* alignment */
  	  memcpy(&addr.addr4, p, INADDRSZ);
  	  
-@@ -504,6 +564,14 @@ int do_doctor(struct dns_header *header,
+@@ -512,6 +572,14 @@ int do_doctor(struct dns_header *header, size_t qlen, char *namebuff)
  	      break;
  	    }
  	}
@@ -166,9 +187,11 @@
        
        if (!ADD_RDLEN(header, p, qlen, rdlen))
  	 return done; /* bad packet */
+diff --git a/src/ubus.c b/src/ubus.c
+index ec910ec..7dba879 100644
 --- a/src/ubus.c
 +++ b/src/ubus.c
-@@ -72,6 +72,13 @@ static struct ubus_object ubus_object =
+@@ -72,6 +72,13 @@ static struct ubus_object ubus_object = {
    .subscribe_cb = ubus_subscribe_cb,
  };
  
@@ -182,7 +205,7 @@
  static void ubus_subscribe_cb(struct ubus_context *ctx, struct ubus_object *obj)
  {
    (void)ctx;
-@@ -105,13 +112,21 @@ static void ubus_disconnect_cb(struct ub
+@@ -105,13 +112,21 @@ static void ubus_disconnect_cb(struct ubus_context *ubus)
  char *ubus_init()
  {
    struct ubus_context *ubus = NULL;
@@ -276,3 +299,6 @@
  void ubus_event_bcast(const char *type, const char *mac, const char *ip, const char *name, const char *interface)
  {
    struct ubus_context *ubus = (struct ubus_context *)daemon->ubus;
+-- 
+2.34.1
+

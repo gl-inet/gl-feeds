@@ -1,5 +1,14 @@
+From d4ac1bd62c3da451e6bd89e1792a5222d3ce73cf Mon Sep 17 00:00:00 2001
+From: Codex <codex@local>
+Date: Tue, 29 Dec 2026 01:12:24 +0800
+Subject: [PATCH 09/11] 306-gl-warn-only-local-nameserver
+
+---
+ src/network.c | 6 +-----
+ 1 file changed, 1 insertion(+), 5 deletions(-)
+
 diff --git a/src/network.c b/src/network.c
-index 1111111..2222222 100644
+index 9015b34..417aceb 100644
 --- a/src/network.c
 +++ b/src/network.c
 @@ -1603,11 +1603,7 @@ void check_servers(int no_loop_check)
@@ -15,3 +24,6 @@ index 1111111..2222222 100644
        
        /* Do we need a socket set? */
        if (!serv->sfd && 
+-- 
+2.34.1
+
