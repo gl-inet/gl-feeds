@@ -1,0 +1,123 @@
+Subject: [PATCH] dns: use getrandom for transaction IDs
+Upstream: https://github.com/zhaojh329/lua-eco/commit/7a4685395320c5e65cb8d5888b194273bd09e83f
+
+Backport: retain the Lua 5.3 DNS parser; introduce only the random-ID C helper
+under the existing eco.core namespace. Do not fall back to predictable IDs.
+
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -54,6 +54,9 @@
+ add_library(bufio MODULE bufio.c)
+ target_link_libraries(bufio PRIVATE ${LIBEV_LIBRARY})
+ set_target_properties(bufio PROPERTIES OUTPUT_NAME bufio PREFIX "")
++
++add_library(dns MODULE dns.c)
++set_target_properties(dns PROPERTIES OUTPUT_NAME dns PREFIX "")
+ 
+ add_library(sys MODULE sys.c)
+ set_target_properties(sys PROPERTIES OUTPUT_NAME sys PREFIX "")
+@@ -197,7 +200,7 @@
+ )
+ 
+ install(
+-    TARGETS sys file time nl genl socket nl80211
++    TARGETS sys file time nl genl socket nl80211 dns
+     DESTINATION ${LUA_INSTALL_PREFIX}/eco/core
+ )
+ 
+--- /dev/null
++++ b/dns.c
+@@ -0,0 +1,44 @@
++/* SPDX-License-Identifier: MIT */
++/* DNS helpers backported from lua-eco 7a4685395320. */
++
++#include <sys/random.h>
++#include <errno.h>
++#include <stdint.h>
++#include <string.h>
++#include <lauxlib.h>
++
++static int lua_transaction_id(lua_State *L)
++{
++    uint16_t id;
++    ssize_t n;
++
++    do {
++        n = getrandom(&id, sizeof(id), GRND_NONBLOCK);
++    } while (n < 0 && errno == EINTR);
++
++    if (n < 0) {
++        lua_pushnil(L);
++        lua_pushstring(L, strerror(errno));
++        return 2;
++    }
++
++    if (n != sizeof(id)) {
++        lua_pushnil(L);
++        lua_pushliteral(L, "short random read");
++        return 2;
++    }
++
++    lua_pushinteger(L, id);
++    return 1;
++}
++
++static const luaL_Reg funcs[] = {
++    {"transaction_id", lua_transaction_id},
++    {NULL, NULL}
++};
++
++int luaopen_eco_core_dns(lua_State *L)
++{
++    luaL_newlib(L, funcs);
++    return 1;
++}
+--- a/dns.lua
++++ b/dns.lua
+@@ -4,6 +4,7 @@
+ -- Referenced from https://github.com/openresty/lua-resty-dns/blob/master/lib/resty/dns/resolver.lua
+ 
+ local socket = require 'eco.socket'
++local dns = require 'eco.core.dns'
+ 
+ local M = {
+     TYPE_A      = 1,
+@@ -32,8 +33,6 @@
+ 
+ local soa_int32_fields = { 'serial', 'refresh', 'retry', 'expire', 'minimum' }
+ 
+-local transaction_id_init
+-
+ local function parse_resolvconf()
+     local nameservers = {}
+     local conf = {}
+@@ -57,16 +56,6 @@
+     conf.nameservers = nameservers
+ 
+     return conf
+-end
+-
+-local function get_next_transaction_id()
+-    if not transaction_id_init then
+-        transaction_id_init = math.random(0, 65535)
+-    else
+-        transaction_id_init = transaction_id_init % 65535 + 1
+-    end
+-
+-    return transaction_id_init
+ end
+ 
+ local function build_request(qname, id, opts)
+@@ -497,7 +486,11 @@
+     local s, answers, req, err
+ 
+     for _, nameserver in ipairs(nameservers) do
+-        local id = get_next_transaction_id()
++        local id
++        id, err = dns.transaction_id()
++        if not id then
++            return nil, err
++        end
+ 
+         req, err = build_request(qname, id, opts)
+         if not req then
