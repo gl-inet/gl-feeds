@@ -1,25 +1,10 @@
-From 5fd6ca905370c5622779e9ca5505a965b32d9027 Mon Sep 17 00:00:00 2001
-From: Dongming Han <handongming@gl-inet.com>
-Date: Mon, 6 Jul 2026 12:23:31 +0800
-Subject: [PATCH] dnsproxy: propagate request mark to bootstrap lookups
-
-Delay upstream hostname resolution until the dial handler receives the
-per-request context.  This lets bootstrap DNS queries inherit the same SO_MARK
-as the downstream request that triggered the upstream dial.
-
-Also isolate bootstrap cache entries by mark, host, and network so a hostname
-resolved under one policy route cannot be reused by another policy.
----
- internal/bootstrap/bootstrap.go    | 44 ++++++++++++------------
- upstream/resolver.go               | 55 +++++++++++++++++++++---------
- upstream/resolver_internal_test.go |  4 ++-
- 3 files changed, 64 insertions(+), 39 deletions(-)
+Subject: [PATCH] Preserve request marks and isolate bootstrap caches
 
 diff --git a/internal/bootstrap/bootstrap.go b/internal/bootstrap/bootstrap.go
-index 4bf8737..d0506cc 100644
+index 945a827..f66ced8 100644
 --- a/internal/bootstrap/bootstrap.go
 +++ b/internal/bootstrap/bootstrap.go
-@@ -122,31 +122,33 @@ func ResolveDialContext(
+@@ -131,31 +131,33 @@ func ResolveDialContext(
  		return nil, fmt.Errorf("resolver is nil: %w", ErrNoResolvers)
  	}
  
@@ -239,6 +224,3 @@ index 0ac1373..7270122 100644
 -	return r.findCached(host, now)
 +	return r.findCached(resolverCacheKey{host: host, network: bootstrap.NetworkIP}, now)
  }
--- 
-2.34.1
-
