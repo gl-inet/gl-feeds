@@ -1,8 +1,17 @@
+From d1fafd9fabb6a6009d0219028866bb4b89a6b589 Mon Sep 17 00:00:00 2001
+From: Codex <codex@local>
+Date: Tue, 29 Dec 2026 01:08:28 +0800
+Subject: [PATCH 06/11] 303-gl-allow-same-hostname
+
+---
+ src/lease.c | 3 +++
+ 1 file changed, 3 insertions(+)
+
 diff --git a/src/lease.c b/src/lease.c
-index 2222222..9dfeb81 100644
+index 42a8719..4533627 100644
 --- a/src/lease.c
 +++ b/src/lease.c
-@@ -1104,6 +1107,9 @@ void lease_set_hostname(struct dhcp_lease *lease, const char *name, int auth, ch
+@@ -1115,6 +1115,9 @@ void lease_set_hostname(struct dhcp_lease *lease, const char *name, int auth, ch
  		continue; 
  	    }
  
@@ -12,3 +21,6 @@ index 2222222..9dfeb81 100644
  	  if (lease->flags & (LEASE_TA | LEASE_NA))
  	    {
  	      if (!(lease_tmp->flags & (LEASE_TA | LEASE_NA)))
+-- 
+2.34.1
+

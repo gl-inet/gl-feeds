@@ -1,5 +1,14 @@
+From b6f4826de982ba5c627c02fed7d7fe59dedf4ddd Mon Sep 17 00:00:00 2001
+From: Codex <codex@local>
+Date: Tue, 29 Dec 2026 01:07:20 +0800
+Subject: [PATCH 03/11] 300-remove-limit-hostname
+
+---
+ src/rfc2131.c | 4 ++--
+ 1 file changed, 2 insertions(+), 2 deletions(-)
+
 diff --git a/src/rfc2131.c b/src/rfc2131.c
-index 9ff28da..de770d0 100644
+index 7b58e69..e7e3837 100644
 --- a/src/rfc2131.c
 +++ b/src/rfc2131.c
 @@ -747,7 +747,7 @@ size_t dhcp_reply(struct dhcp_context *context, char *iface_name, int int_index,
@@ -20,3 +29,6 @@ index 9ff28da..de770d0 100644
  	client_hostname = daemon->dhcp_buff;
      }
  
+-- 
+2.34.1
+

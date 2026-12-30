@@ -1,8 +1,18 @@
+From 8d4bf425ca461935d9c9e9411f747b1f31cbc24d Mon Sep 17 00:00:00 2001
+From: Codex <codex@local>
+Date: Tue, 29 Dec 2026 01:07:47 +0800
+Subject: [PATCH 04/11] 301-gl-dhcp-mode-passthrough
+
+---
+ src/dnsmasq.h | 1 +
+ src/option.c  | 7 +++++++
+ 2 files changed, 8 insertions(+)
+
 diff --git a/src/dnsmasq.h b/src/dnsmasq.h
-index 90f3704..1111111 100644
+index 60a3224..568a2e2 100644
 --- a/src/dnsmasq.h
 +++ b/src/dnsmasq.h
-@@ -1342,6 +1342,7 @@ extern struct daemon {
+@@ -1354,6 +1354,7 @@ extern struct daemon {
    /* file for packet dumps. */
    int dumpfd;
  #endif
@@ -11,18 +21,18 @@ index 90f3704..1111111 100644
    uint max_procs_used;
  } *daemon;
 diff --git a/src/option.c b/src/option.c
-index a13f1fa..3333333 100644
+index 274732f..0a87121 100644
 --- a/src/option.c
 +++ b/src/option.c
-@@ -197,6 +197,7 @@ struct myoption {
+@@ -200,6 +200,7 @@ struct myoption {
  #define LOPT_DO_ENCODE     388
  #define LOPT_LEASEQUERY    389
  #define LOPT_SPLIT_RELAY   390
 +#define LOPT_DHCP_MODE     503
+ #define LOPT_LOG_MALLOC    391
  
  #ifdef HAVE_GETOPT_LONG
- static const struct option opts[] =  
-@@ -389,6 +390,7 @@ static const struct myoption opts[] =
+@@ -393,6 +394,7 @@ static const struct myoption opts[] =
      { "dumpmask", 1, 0, LOPT_DUMPMASK },
      { "dhcp-ignore-clid", 0, 0,  LOPT_IGNORE_CLID },
      { "dynamic-host", 1, 0, LOPT_DYNHOST },
@@ -30,7 +40,7 @@ index a13f1fa..3333333 100644
      { "log-debug", 0, 0, LOPT_LOG_DEBUG },
      { "umbrella", 2, 0, LOPT_UMBRELLA },
      { "quiet-tftp", 0, 0, LOPT_QUIET_TFTP },
-@@ -598,6 +600,7 @@ static struct {
+@@ -603,6 +605,7 @@ static struct {
    { LOPT_DUMPFILE, ARG_ONE, "<path>", gettext_noop("Path to debug packet dump file."), NULL },
    { LOPT_DUMPMASK, ARG_ONE, "<hex>", gettext_noop("Mask which packets to dump."), NULL },
    { LOPT_SCRIPT_TIME, OPT_LEASE_RENEW, NULL, gettext_noop("Call dhcp-script when lease expiry changes."), NULL },
@@ -38,7 +48,7 @@ index a13f1fa..3333333 100644
    { LOPT_UMBRELLA, ARG_ONE, "[=<optspec>]", gettext_noop("Send Cisco Umbrella identifiers including remote IP."), NULL },
    { LOPT_QUIET_TFTP, OPT_QUIET_TFTP, NULL, gettext_noop("Do not log routine TFTP."), NULL },
    { LOPT_NORR, OPT_NORR, NULL, gettext_noop("Suppress round-robin ordering of DNS records."), NULL },
-@@ -2372,6 +2375,10 @@ static int one_opt(int option, char *arg, char *errstr, char *gen_err, int comma
+@@ -2378,6 +2381,10 @@ static int one_opt(int option, char *arg, char *errstr, char *gen_err, int comma
      case LOPT_DUMPMASK:  /* --dumpmask */
        daemon->dump_mask = strtol(arg, NULL, 0);
        break;
@@ -49,3 +59,6 @@ index a13f1fa..3333333 100644
        
  #ifdef HAVE_DHCP      
      case 'l':  /* --dhcp-leasefile */
+-- 
+2.34.1
+
